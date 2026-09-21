@@ -96,7 +96,35 @@ def test_zfs_subdirectory_volume_is_a_blocker():
     plan = build_plan("a", discover_all(client), zfs, cfg())
     assert len(plan.blockers) == 1
     assert "subdirectory of dataset pool/shared" in plan.blockers[0]
-    assert "pool/a@" in render_plan(plan)
+    assert plan.datasets == ["pool/a"]  # never the dataset a subdirectory merely sits in
+
+
+def test_blocked_plans_do_not_list_the_steps_or_a_snapshot_call():
+    client = FakeClient([container("a-x-1", "a", "x", ["/pool/shared/sub"])])
+    plan = build_plan("a", discover_all(client), FakeZFS({"/pool/shared": "pool/shared"}), cfg())
+    text = render_plan(plan)
+    assert plan.datasets == []
+    assert "Steps that a real run would perform" not in text
+    assert "zfs snapshot" not in text
+    assert "A real run would refuse to proceed" in text
+
+
+def test_clean_zfs_plan_lists_a_snapshot_of_every_exact_dataset():
+    client = FakeClient([container("a-x-1", "a", "x", ["/pool/a", "/pool/b"])])
+    zfs = FakeZFS({"/pool/a": "pool/a", "/pool/b": "pool/b"})
+    plan = build_plan("a", discover_all(client), zfs, cfg())
+    text = render_plan(plan)
+    assert not plan.blockers
+    assert f"zfs snapshot pool/a@{plan.tag} pool/b@{plan.tag}" in text
+
+
+def test_snapshot_tag_uses_the_configured_prefix():
+    client = FakeClient([container("a-x-1", "a", "x", [])])
+    config = Config.model_validate(
+        {"repo": {"location": "/r", "password_file": "/p"}, "snapshot": {"tag_prefix": "backup"}}
+    )
+    assert build_plan("a", discover_all(client), NoZFS(), config).tag.startswith("backup-a-")
+    assert build_plan("a", discover_all(client), NoZFS(), cfg()).tag.startswith("dasbar-a-")
 
 
 def test_shared_dataset_groups_stacks_via_zfs():

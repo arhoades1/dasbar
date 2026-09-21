@@ -47,7 +47,7 @@ class BackupPlan:
 
     @property
     def datasets(self) -> list[str]:
-        return sorted({v.match.name for v in self.volumes if v.match})
+        return sorted({v.match.name for v in self.volumes if v.match and v.status == "ok"})
 
 
 def build_plan(
@@ -124,7 +124,7 @@ def build_plan(
         stacks=stacks,
         volumes=volumes,
         zfs_checked=zfs_checked,
-        tag=f"dasbar-{target}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}",
+        tag=f"{config.snapshot.tag_prefix}-{target}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}",
         retention={m: config.retention_for(stacks[m].retention_overrides) for m in group.members},
         ordering=ordering,
         blockers=blockers,
@@ -183,21 +183,22 @@ def render_plan(plan: BackupPlan) -> str:
             f"{vp.volume.destination}  [{where}]"
         )
 
-    datasets = " ".join(f"{d}@{plan.tag}" for d in plan.datasets) or "<one ref per dataset>"
-    stacks = ", ".join(plan.group.members)
-    lines += [
-        "",
-        "Steps that a real run would perform:",
-        "  1. write in-flight journal entry",
-        f"  2. pause {len(plan.running_containers)} running container(s), in the pause order above",
-        f"  3. zfs snapshot {datasets}   (single atomic call)",
-        "  4. unpause in the unpause order above, then update the journal",
-        f"  5. restic backup, per stack, from the snapshot: {stacks}",
-        "  6. write a manifest per stack"
-        + (" (shared group_id)" if len(plan.group.members) > 1 else ""),
-        "  7. destroy the shared snapshot, then restic forget --prune per stack",
-        "  8. clear the journal entry",
-    ]
+    if not plan.blockers:
+        datasets = " ".join(f"{d}@{plan.tag}" for d in plan.datasets) or "<one ref per dataset>"
+        stacks = ", ".join(plan.group.members)
+        lines += [
+            "",
+            "Steps that a real run would perform:",
+            "  1. write in-flight journal entry",
+            f"  2. pause {len(plan.running_containers)} running container(s), in the pause order above",
+            f"  3. zfs snapshot {datasets}   (single atomic call)",
+            "  4. unpause in the unpause order above, then update the journal",
+            f"  5. restic backup, per stack, from the snapshot: {stacks}",
+            "  6. write a manifest per stack"
+            + (" (shared group_id)" if len(plan.group.members) > 1 else ""),
+            "  7. destroy the shared snapshot, then restic forget --prune per stack",
+            "  8. clear the journal entry",
+        ]
 
     if plan.warnings:
         lines += ["", "Warnings:"] + [f"  ! {w}" for w in plan.warnings]

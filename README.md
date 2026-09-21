@@ -69,7 +69,7 @@ Loads the settings, discovers the stack and its `dasbar.*` labels from Docker, w
 - **Group:** the member stacks, and why each is linked (shared host path/dataset, or a declared `dasbar.depends_on` label)
 - **Dependency tree and order:** the stacks (and, inside a stack, the services) as a tree, then the order a real run would pause them (dependents first, in layers; entries on one line run in parallel) and unpause them (dependencies first)
 - **Volumes:** each volume's host path and, when ZFS is available, its dataset
-- **Steps:** what a real run would do, in order
+- **Steps:** what a real run would do, in order (omitted when something blocks it, so a refused plan never shows a snapshot call)
 - **Warnings and blockers:** anything that would make a real run refuse to proceed
 
 It exits 1 if there are blockers: a stack in the group that isn't enabled (`dasbar.enable`), a bad or unknown `dasbar.*` label, a dependency loop (`a -> b -> a`, shown with the path), a `dasbar.depends_on` naming a stack that isn't running anywhere, a volume inside a dataset rather than at its root, a volume not on any dataset, or a group larger than `groups.confirm_size_threshold` (override with `--confirm-group-size`).
