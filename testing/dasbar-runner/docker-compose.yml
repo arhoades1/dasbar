@@ -1,0 +1,45 @@
+# Self-contained dasbar test runner, for deploying as one project (for
+# example from Arcane, which takes a single compose file, so nothing is
+# layered). It runs `dasbar backup $DASBAR_STACK --dry-run` once and exits:
+# read the result in the project's container logs. Config is inlined below
+# (keep it in step with testing/config/config.toml) and needs Compose 2.23.1+.
+#
+# The image is built from this repo (context ../..). If your tooling can't
+# build, run `docker build -t dasbar:latest .` once on the host instead.
+name: dasbar-test-runner
+
+services:
+  dasbar:
+    build:
+      context: ../..
+    image: dasbar:latest
+    pid: host
+    devices:
+      - /dev/zfs
+    restart: "no"
+    command: ["backup", "${DASBAR_STACK:-dasbar-test-app}", "--dry-run"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${DASBAR_TEST_REPO:?set DASBAR_TEST_REPO, see .env.example}:/repo
+      - ${DASBAR_TEST_COMPOSE_DIR:?set DASBAR_TEST_COMPOSE_DIR, see .env.example}:${DASBAR_TEST_COMPOSE_DIR}:ro
+    configs:
+      - source: dasbar-config
+        target: /etc/dasbar/config.toml
+        mode: 0600
+      - source: restic-password
+        target: /etc/dasbar/restic-password
+        mode: 0600
+
+configs:
+  dasbar-config:
+    content: |
+      [repo]
+      location = "/repo"
+      password_file = "/etc/dasbar/restic-password"
+
+      [stacks.dasbar-test-app]
+      [stacks.dasbar-test-cache]
+      [stacks.dasbar-test-sibling]
+      [stacks.dasbar-test-subdir]
+  restic-password:
+    content: dasbar-test-only-password

@@ -6,3 +6,5 @@ build/
 testing/stacks/*/data/
 testing/repo/*
 !testing/repo/.gitkeep
+testing/stacks/data/
+.env

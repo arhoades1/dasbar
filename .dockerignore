@@ -11,3 +11,5 @@ Dockerfile
 examples/
 tests/
 testing/
+.env
+.env.example

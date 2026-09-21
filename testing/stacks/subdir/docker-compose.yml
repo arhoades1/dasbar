@@ -1,0 +1,11 @@
+# Deliberately misconfigured: its volume is a plain subdirectory of a larger
+# dataset, not a dataset root, so it can't be snapshotted independently. On a
+# ZFS host `dasbar backup dasbar-test-subdir --dry-run` must report a blocker.
+name: dasbar-test-subdir
+
+services:
+  writer:
+    image: busybox
+    command: ["sleep", "infinity"]
+    volumes:
+      - ${DASBAR_TEST_DATA:?set DASBAR_TEST_DATA, see .env.example}/subdir/inner:/data

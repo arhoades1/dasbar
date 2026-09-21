@@ -10,11 +10,11 @@ services:
   web:
     image: nginx:alpine
     volumes:
-      - ./data/html:/usr/share/nginx/html
+      - ${DASBAR_TEST_DATA:?set DASBAR_TEST_DATA, see .env.example}/app/html:/usr/share/nginx/html
   db:
     image: postgres:16-alpine
     environment:
       POSTGRES_PASSWORD: test
     volumes:
-      - ./data/pgdata:/var/lib/postgresql/data
-      - ./data/pgwal:/var/lib/postgresql/wal
+      - ${DASBAR_TEST_DATA:?set DASBAR_TEST_DATA, see .env.example}/app/pgdata:/var/lib/postgresql/data
+      - ${DASBAR_TEST_DATA:?set DASBAR_TEST_DATA, see .env.example}/app/pgwal:/var/lib/postgresql/wal

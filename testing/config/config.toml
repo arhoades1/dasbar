@@ -7,3 +7,4 @@ password_file = "/etc/dasbar/restic-password"
 [stacks.dasbar-test-app]
 [stacks.dasbar-test-cache]
 [stacks.dasbar-test-sibling]
+[stacks.dasbar-test-subdir]

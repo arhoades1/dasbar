@@ -87,7 +87,7 @@ Backing up either stack then pulls in the other. dasbar reads this from the comp
 
 ## Trying it locally
 
-[testing/stacks/](testing/stacks/) holds three small stacks that exercise grouping: `dasbar-test-cache` (Redis), `dasbar-test-app` (nginx and Postgres, declares a dependency on the cache), and `dasbar-test-sibling` (mounts the cache's data directory). Backing up any of them yields one group of all three.
+[testing/stacks/](testing/stacks/) holds four small stacks. Three exercise grouping: `dasbar-test-cache` (Redis), `dasbar-test-app` (nginx and Postgres, declares a dependency on the cache), and `dasbar-test-sibling` (mounts the cache's data directory). Backing up any of them yields one group of all three. The fourth, `dasbar-test-subdir`, is deliberately misconfigured (see below). Stack data lives under `testing/stacks/data/` unless `DASBAR_TEST_DATA` says otherwise.
 
 ```
 testing/stacks.sh up
@@ -97,6 +97,92 @@ testing/stacks.sh down
 ```
 
 [docker-compose.test.yml](docker-compose.test.yml) swaps in the test config, mounts the local repo directory, and mounts the test stacks' compose files at the same absolute path Docker recorded, so the `x-dasbar` declaration can be read. Without it the dry run warns that it couldn't check.
+
+## Testing on a ZFS host
+
+The dry run checks each volume against real datasets, so the test stacks need a matching layout. Replace `tank` with your pool. The stack data goes outside the git checkout, under one root that `DASBAR_TEST_DATA` points at.
+
+**1. Create the datasets.** Children inherit their mountpoint from the parent, so these mount at `/mnt/tank/dasbar-test/...` (adjust if your pool mounts elsewhere). `-p` also creates the intermediate `app` and `cache` datasets.
+
+```
+zfs create tank/dasbar-test
+zfs create -p tank/dasbar-test/app/html
+zfs create tank/dasbar-test/app/pgdata
+zfs create tank/dasbar-test/app/pgwal
+zfs create -p tank/dasbar-test/cache/redis
+```
+
+| Dataset | Used by | Exercises |
+|---|---|---|
+| `app/html`, `app/pgdata`, `app/pgwal` | `dasbar-test-app` | one stack with several volumes, each on its own dataset (one atomic snapshot later) |
+| `cache/redis` | `dasbar-test-cache` and `dasbar-test-sibling` | two stacks on one dataset, so they must form a group |
+| *(none: `subdir/inner` is a plain directory in `tank/dasbar-test`)* | `dasbar-test-subdir` | the misconfigured case: a volume inside a dataset instead of at its root |
+
+`dasbar-test-app` also declares `x-dasbar depends_on` the cache stack, which covers the declared-dependency link.
+
+**2. Start the stacks** from the repo root:
+
+```
+DASBAR_TEST_DATA=/mnt/tank/dasbar-test testing/stacks.sh up
+```
+
+**3. Check the container can see ZFS.** If this fails, the dry run will warn "ZFS check failed" and skip dataset checks. A version mismatch between the image's `zfs` tools and the host kernel module is the likely cause.
+
+```
+docker compose -f docker-compose.yml -f docker-compose.zfs.yml run --rm --entrypoint zfs dasbar list
+```
+
+**4. Run the dry runs.** Three compose files are layered: base, ZFS access, and the test config with its local repo.
+
+```
+alias dasbar-test='docker compose -f docker-compose.yml -f docker-compose.zfs.yml -f docker-compose.test.yml run --rm dasbar'
+dasbar-test config validate
+dasbar-test backup dasbar-test-app --dry-run
+dasbar-test backup dasbar-test-subdir --dry-run
+```
+
+Expected:
+- `dasbar-test-app`: a group of `app`, `cache` and `sibling`, with the cache/sibling link reported as `share dataset tank/dasbar-test/cache/redis`, every volume on its own dataset, and no blockers (exit 0).
+- `dasbar-test-subdir`: a blocker saying the volume is a subdirectory of dataset `tank/dasbar-test` (exit 1).
+
+`config validate` will warn that `testing/config/config.toml` isn't mode 0600, because git doesn't preserve permissions. `chmod 600 testing/config/*` clears it. Nothing writes to the pool yet except the stacks' own data: snapshots aren't implemented, so the dry run only reads dataset properties.
+
+## Running the test stacks from Arcane
+
+Arcane deploys one compose file per project from a git repo, so the test stacks and a dry-run runner are set up as separate projects. Create the datasets from the section above first (Arcane doesn't do that), and note that I haven't been able to check Arcane's UI, so field names may differ slightly.
+
+**1. Add this repo** as a git source in Arcane (branch `main`).
+
+**2. Create four projects** from these compose paths, one env value each. Name each project exactly as shown: dasbar finds stacks by their Compose project name, and both the config and `x-dasbar depends_on` use these names.
+
+| Project name | Compose path |
+|---|---|
+| `dasbar-test-cache` | `testing/stacks/cache/docker-compose.yml` |
+| `dasbar-test-app` | `testing/stacks/app/docker-compose.yml` |
+| `dasbar-test-sibling` | `testing/stacks/sibling/docker-compose.yml` |
+| `dasbar-test-subdir` | `testing/stacks/subdir/docker-compose.yml` |
+
+Each needs the env from [testing/stacks/.env.example](testing/stacks/.env.example), set in the project's env editor (or once, if your Arcane version has global variables):
+
+```
+DASBAR_TEST_DATA=/mnt/tank/dasbar-test
+```
+
+The stacks refuse to deploy without it, on purpose, rather than falling back to a relative path inside Arcane's own directory.
+
+**3. Create a fifth project** from `testing/dasbar-runner/docker-compose.yml`, named `dasbar-test-runner`, with the env from [testing/dasbar-runner/.env.example](testing/dasbar-runner/.env.example):
+
+| Variable | Meaning |
+|---|---|
+| `DASBAR_STACK` | stack to dry-run (`dasbar-test-app` or `dasbar-test-subdir`) |
+| `DASBAR_TEST_REPO` | existing host directory for the local backup repo |
+| `DASBAR_TEST_COMPOSE_DIR` | where Arcane keeps project compose files on the host, so dasbar can read the `x-dasbar` declarations; mounted at the same path in the container |
+
+Find `DASBAR_TEST_COMPOSE_DIR` from the `com.docker.compose.project.config_files` label on a running test container (Arcane's container view, or `docker inspect`), and use the directory that holds the per-project folders.
+
+The runner is a one-shot: deploying it runs `backup $DASBAR_STACK --dry-run` and exits, and the plan is in the container's logs. To try another stack, change `DASBAR_STACK` and redeploy. It builds the image from the repo checkout; if Arcane can't build, run `docker build -t dasbar:latest .` on the host once. Its inline config needs Compose 2.23.1 or newer.
+
+If the dry run says `No Compose stack named ... Discovered stacks: ...`, Arcane named a project differently from what's expected: rename it to match the list. If it warns that a compose file "is not readable", `DASBAR_TEST_COMPOSE_DIR` is wrong.
 
 ## Configuration
 
