@@ -32,7 +32,7 @@ docker compose run --rm dasbar backup my-stack --dry-run
 
 `backup` reads `/etc/dasbar/config.toml` from the host (see Configuration below); `--version` doesn't need it.
 
-dasbar is a one-shot CLI, not a service. For scheduled backups, run the same `docker compose run` line from host cron, once per backup group (not once per member stack).
+dasbar is a CLI, not a service; this compose file runs one command per `run`. (The Arcane test runner instead idles so you can shell in.) For scheduled backups, run the same `docker compose run` line from host cron, once per backup group (not once per member stack).
 
 The base [docker-compose.yml](docker-compose.yml) works on any Docker host. It mounts the Docker socket, `/etc/dasbar` (read-only config) and `/var/lib/dasbar` (in-flight journal). On a ZFS host, layer on the overlay that adds host PID and `/dev/zfs`:
 
@@ -174,13 +174,21 @@ The stacks refuse to deploy without it, on purpose, rather than falling back to 
 
 | Variable | Meaning |
 |---|---|
-| `DASBAR_STACK` | stack to dry-run (`dasbar-test-app` or `dasbar-test-subdir`) |
 | `DASBAR_TEST_REPO` | existing host directory for the local backup repo |
 | `DASBAR_TEST_COMPOSE_DIR` | where Arcane keeps project compose files on the host, so dasbar can read the `x-dasbar` declarations; mounted at the same path in the container |
 
 Find `DASBAR_TEST_COMPOSE_DIR` from the `com.docker.compose.project.config_files` label on a running test container (Arcane's container view, or `docker inspect`), and use the directory that holds the per-project folders.
 
-The runner is a one-shot: deploying it runs `backup $DASBAR_STACK --dry-run` and exits, and the plan is in the container's logs. To try another stack, change `DASBAR_STACK` and redeploy. It pulls the image from the Gitea registry (`git.bippythefrog.com/arhoades/dasbar:latest`), so that image must be published first (see below); if the package is private, add registry credentials for `git.bippythefrog.com` in Arcane's registry settings. Its inline config needs Compose 2.23.1 or newer.
+The runner container idles (named `dasbar-runner`) so you can shell in and run dasbar by hand, from Arcane's container terminal or on the host:
+
+```
+docker exec -it dasbar-runner bash
+dasbar config validate
+dasbar backup dasbar-test-app --dry-run
+dasbar backup dasbar-test-subdir --dry-run
+```
+
+It pulls the image from the Gitea registry (`git.bippythefrog.com/arhoades/dasbar:latest`), so that image must be published first (see below); if the package is private, add registry credentials for `git.bippythefrog.com` in Arcane's registry settings. Its inline config needs Compose 2.23.1 or newer.
 
 If the dry run says `No Compose stack named ... Discovered stacks: ...`, Arcane named a project differently from what's expected: rename it to match the list. If it warns that a compose file "is not readable", `DASBAR_TEST_COMPOSE_DIR` is wrong.
 

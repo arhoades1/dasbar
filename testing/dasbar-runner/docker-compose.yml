@@ -1,8 +1,9 @@
 # Self-contained dasbar test runner, for deploying as one project (for
 # example from Arcane, which takes a single compose file, so nothing is
-# layered). It runs `dasbar backup $DASBAR_STACK --dry-run` once and exits:
-# read the result in the project's container logs. Config is inlined below
-# (keep it in step with testing/config/config.toml) and needs Compose 2.23.1+.
+# layered). The container idles so you can shell into it and run dasbar by hand:
+#   docker exec -it dasbar-runner bash      (then: dasbar backup <stack> --dry-run)
+# Config is inlined below (keep it in step with testing/config/config.toml)
+# and needs Compose 2.23.1+.
 #
 # The image comes from the Gitea registry. After changing dasbar's code, rebuild
 # and push it (see "Publishing the image" in the README) before redeploying.
@@ -11,11 +12,15 @@ name: dasbar-test-runner
 services:
   dasbar:
     image: git.bippythefrog.com/arhoades/dasbar:latest
+    container_name: dasbar-runner
     pid: host
     devices:
       - /dev/zfs
-    restart: "no"
-    command: ["backup", "${DASBAR_STACK:-dasbar-test-app}", "--dry-run"]
+    restart: unless-stopped
+    # Replaces the image's `dasbar` entrypoint so the container stays up; init
+    # lets `sleep` (PID 1) respond to stop signals instead of a 10s kill delay.
+    init: true
+    entrypoint: ["sleep", "infinity"]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${DASBAR_TEST_REPO:?set DASBAR_TEST_REPO, see .env.example}:/repo
