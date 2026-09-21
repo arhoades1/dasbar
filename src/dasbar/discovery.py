@@ -16,14 +16,20 @@ CONFIG_FILES_LABEL = "com.docker.compose.project.config_files"
 IGNORED_SOURCES = {"/var/run/docker.sock", "/run/docker.sock"}
 
 
-def discover_all(client: Any) -> dict[str, StackDescriptor]:
+def discover_all(
+    client: Any, compose_paths: dict[str, str] | None = None
+) -> dict[str, StackDescriptor]:
+    compose_paths = compose_paths or {}
     by_project: dict[str, list[Any]] = {}
     for container in client.containers.list(all=True, filters={"label": PROJECT_LABEL}):
         by_project.setdefault(container.labels[PROJECT_LABEL], []).append(container)
-    return {name: _describe(name, cs) for name, cs in sorted(by_project.items())}
+    return {
+        name: _describe(name, cs, compose_paths.get(name))
+        for name, cs in sorted(by_project.items())
+    }
 
 
-def _describe(name: str, containers: list[Any]) -> StackDescriptor:
+def _describe(name: str, containers: list[Any], compose_path: str | None) -> StackDescriptor:
     infos: list[ContainerInfo] = []
     volumes: list[VolumeMount] = []
     for c in sorted(containers, key=lambda c: c.name):
@@ -44,7 +50,10 @@ def _describe(name: str, containers: list[Any]) -> StackDescriptor:
                 )
             )
 
-    files = [f for f in containers[0].labels.get(CONFIG_FILES_LABEL, "").split(",") if f]
+    if compose_path:
+        files = [compose_path]
+    else:
+        files = [f for f in containers[0].labels.get(CONFIG_FILES_LABEL, "").split(",") if f]
     depends_on, warnings = _declared_depends_on(files)
     return StackDescriptor(
         name=name,

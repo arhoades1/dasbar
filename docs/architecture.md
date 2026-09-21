@@ -55,19 +55,22 @@ Two independent things can force stacks to be backed up together instead of sepa
 
 dasbar's own bookkeeping — configs, backup history, container/discovery info — gets very different treatment depending on the category. Guiding rule: persist only what can't be safely recomputed, and never duplicate what restic/ZFS/Docker already authoritatively track. A local index that can drift from reality is worse than no index.
 
-- **Static config** — repo location, retention policy (with per-stack overrides), the group-size confirmation threshold: small, user-edited, lives in one file (`/etc/dasbar/config.toml`), validated with the same Pydantic approach as every other schema in this tool. Secrets (the restic repo password) are never embedded inline — reference a file path or command, the same pattern restic itself uses (`RESTIC_PASSWORD_FILE`/`RESTIC_PASSWORD_COMMAND`), and keep the config file at `0600`.
+- **Static config** — repo location, retention policy, the group-size confirmation threshold, and the list of stacks enabled for backup: small, user-edited, lives in one file (`/etc/dasbar/config.toml`), validated with the same Pydantic approach as every other schema in this tool. Secrets (the restic repo password) are never embedded inline — reference a file path or command, the same pattern restic itself uses (`RESTIC_PASSWORD_FILE`/`RESTIC_PASSWORD_COMMAND`), and keep the config file at `0600`. The repo location is any restic repository string, so a plain directory path gives a local repo (useful for testing) with no extra mechanism.
+- **Stacks are opt-in.** Only a stack with a `[stacks.<name>]` table can be backed up; per-stack settings (retention override, `compose_path`) live in that same table. Because a group must be backed up jointly, every member of a computed group has to be enabled; if one isn't, the run refuses and names it rather than pausing a stack the user never opted in or leaving it out of the snapshot.
   ```toml
   [repo]
-  location = "sftp:backup-host:/repos/dasbar"
+  location = "sftp:backup-host:/repos/dasbar"   # or a local path: "/srv/backups/dasbar"
   password_file = "/etc/dasbar/restic-password"
 
   [retention]
   default = { keep_daily = 7, keep_weekly = 4, keep_monthly = 6 }
-  [retention.overrides.postgres-stack]
-  keep_daily = 14
 
   [groups]
   confirm_size_threshold = 5
+
+  [stacks.webapp]
+  [stacks.postgres-stack]
+  retention = { keep_daily = 14 }
   ```
 - **Backup history** — not a separate local database. restic's own repo, queried via `restic snapshots --tag <stack> --json`, is the source of truth for "what backups exist"; the manifest sidecar (Phase 7) makes any individual backup self-describing without needing dasbar's index at all. A local index would inevitably drift from reality the first time someone runs `restic forget` by hand, restores the repo from elsewhere, or the tool crashes mid-write — so don't build one. If `list`'s performance against a remote repo ever actually becomes a problem, add a rebuildable cache then (`dasbar reindex` regenerates it straight from restic) — not speculatively now.
 - **Discovery/runtime state** (`StackDescriptor`, volume→dataset resolution, computed `BackupGroup`, live container state) — never persisted, always recomputed at the start of every command. Caching this is actively dangerous: a stale cached group would silently under-pause a newly-shared dataset or a newly-declared `x-dasbar depends_on`, reintroducing exactly the consistency bug the grouping mechanism exists to prevent.
@@ -116,7 +119,8 @@ toolname/
     cli.py              # Typer app: backup, restore, list, verify, inspect, recover,
                           # config validate — see cli-and-config.md for the full reference
     config.py            # Loads/validates /etc/dasbar/config.toml (Pydantic): repo location,
-                          # retention policy + per-stack overrides, group-size threshold
+                          # retention defaults, group-size threshold, opted-in stacks
+                          # (each with optional retention override / compose_path)
     state.py             # In-flight operation journal: write before pause, update per phase,
                           # delete on clean exit; startup check for orphaned journals
     models.py           # Pydantic models: StackDescriptor, SnapshotHandle, Manifest, BackupGroup
@@ -167,7 +171,7 @@ Build bottom-up: shared contracts and models first, then leaf modules you can un
 
 **Phase 1 — Core data models & config**
 - `models.py`: `StackDescriptor` (stack name, compose path, resolved volume→dataset map, env/secrets paths, declared `x-dasbar depends_on`), `SnapshotHandle` (opaque backend-specific reference, one per dataset, grouped by a shared tag), `Manifest` (stack name, timestamp, restic snapshot ID, ZFS snapshot refs, image digests, compose file hash, optional `group_id`), `BackupGroup` (member stack names, shared snapshot tag)
-- `config.py`: Pydantic schema for `/etc/dasbar/config.toml` (repo location, retention defaults + per-stack overrides, group-size threshold) per **Local state & configuration** — secrets referenced by path, never inline
+- `config.py`: Pydantic schema for `/etc/dasbar/config.toml` (repo location, retention defaults, group-size threshold, opted-in stacks with per-stack overrides) per **Local state & configuration** — secrets referenced by path, never inline; a stack must be enabled to be backed up, and every member of its group must be too
 - These are the contracts everything else is built against — get them right before writing logic that depends on them
 
 **Phase 2 — SnapshotBackend interface + ZFS implementation**

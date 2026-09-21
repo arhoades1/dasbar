@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+from dasbar.config import Config
 from dasbar.discovery import (
     CONFIG_FILES_LABEL,
     PROJECT_LABEL,
@@ -19,6 +20,16 @@ def container(name, project, service, sources, status="running", config_files=""
         status=status,
         labels={PROJECT_LABEL: project, SERVICE_LABEL: service, CONFIG_FILES_LABEL: config_files},
         attrs={"Mounts": mounts},
+    )
+
+
+def cfg(*stacks, threshold=5):
+    return Config.model_validate(
+        {
+            "repo": {"location": "/r", "password_file": "/p"},
+            "groups": {"confirm_size_threshold": threshold},
+            "stacks": {name: {} for name in stacks},
+        }
     )
 
 
@@ -64,7 +75,7 @@ def test_shared_path_and_declared_dependency_form_one_group(tmp_path):
     stacks = discover_all(client)
     assert stacks["app"].declared_depends_on == ["cache"]
 
-    plan = build_plan("app", stacks, NoZFS())
+    plan = build_plan("app", stacks, NoZFS(), cfg("app", "cache", "sib"))
     assert plan.group.members == ["app", "cache", "sib"]
     assert "other" not in plan.group.members
     assert not plan.blockers
@@ -76,7 +87,7 @@ def test_unreadable_compose_file_warns(tmp_path):
     client = FakeClient(
         [container("a-x-1", "a", "x", ["/d/a"], config_files=str(tmp_path / "missing.yml"))]
     )
-    plan = build_plan("a", discover_all(client), NoZFS())
+    plan = build_plan("a", discover_all(client), NoZFS(), cfg("a"))
     assert any("not readable" in w for w in plan.warnings)
 
 
@@ -87,7 +98,7 @@ def test_zfs_subdirectory_volume_is_a_blocker():
         ]
     )
     zfs = FakeZFS({"/pool/a": "pool/a", "/pool/shared": "pool/shared"})
-    plan = build_plan("a", discover_all(client), zfs)
+    plan = build_plan("a", discover_all(client), zfs, cfg("a"))
     assert len(plan.blockers) == 1
     assert "subdirectory of dataset pool/shared" in plan.blockers[0]
     assert "pool/a@" in render_plan(plan)
@@ -100,7 +111,7 @@ def test_shared_dataset_groups_stacks_via_zfs():
             container("b-x-1", "b", "x", ["/pool/one"]),
         ]
     )
-    plan = build_plan("a", discover_all(client), FakeZFS({"/pool/one": "pool/one"}))
+    plan = build_plan("a", discover_all(client), FakeZFS({"/pool/one": "pool/one"}), cfg("a", "b"))
     assert plan.group.members == ["a", "b"]
     assert "share dataset pool/one" in plan.group.links[0]
 
@@ -108,5 +119,30 @@ def test_shared_dataset_groups_stacks_via_zfs():
 def test_group_size_threshold_blocks_without_confirmation():
     client = FakeClient([container(f"a-x-{i}", "a", "x", []) for i in range(3)])
     stacks = discover_all(client)
-    assert build_plan("a", stacks, NoZFS(), size_threshold=2).blockers
-    assert not build_plan("a", stacks, NoZFS(), confirm_group_size=True, size_threshold=2).blockers
+    config = cfg("a", threshold=2)
+    assert build_plan("a", stacks, NoZFS(), config).blockers
+    assert not build_plan("a", stacks, NoZFS(), config, confirm_group_size=True).blockers
+
+
+def test_stacks_must_be_enabled_including_group_members():
+    client = FakeClient(
+        [
+            container("a-x-1", "a", "x", ["/d/shared"]),
+            container("b-x-1", "b", "x", ["/d/shared"]),
+        ]
+    )
+    stacks = discover_all(client)
+    plan = build_plan("a", stacks, NoZFS(), cfg("a"))
+    assert plan.blockers == ["b is not enabled in config (add a [stacks.b] table)"]
+    assert build_plan("a", stacks, NoZFS(), cfg()).blockers[0].startswith("a is not enabled")
+    assert not build_plan("a", stacks, NoZFS(), cfg("a", "b")).blockers
+
+
+def test_compose_path_override_replaces_label(tmp_path):
+    override = tmp_path / "override.yml"
+    override.write_text("x-dasbar:\n  depends_on: [other]\n")
+    client = FakeClient([container("a-x-1", "a", "x", [], config_files="/labeled/nope.yml")])
+    stack = discover_all(client, {"a": str(override)})["a"]
+    assert stack.compose_files == [str(override)]
+    assert stack.declared_depends_on == ["other"]
+    assert not stack.warnings

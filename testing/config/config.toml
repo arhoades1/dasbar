@@ -1,0 +1,9 @@
+# Config for the local test stacks. The repo is a plain directory
+# (testing/repo, mounted at /repo in the container), so no remote is needed.
+[repo]
+location = "/repo"
+password_file = "/etc/dasbar/restic-password"
+
+[stacks.dasbar-test-app]
+[stacks.dasbar-test-cache]
+[stacks.dasbar-test-sibling]

@@ -8,6 +8,8 @@ Companion to `architecture.md`. That file explains *why* the system is shaped th
 
 ```toml
 [repo]
+# Any restic repository string. An absolute path is a local repo, e.g. for testing:
+#   location = "/srv/backups/dasbar"
 location = "sftp:backup-host:/repos/dasbar"
 password_file = "/etc/dasbar/restic-password"   # or password_command = "..."
 
@@ -22,25 +24,26 @@ archive_size_limit_mb = 2048                    # above this, fall back to diges
 [retention]
 default = { keep_daily = 7, keep_weekly = 4, keep_monthly = 6 }
 
-[retention.overrides.postgres-stack]
-keep_daily = 14
-
 [groups]
 confirm_size_threshold = 5                      # backup groups larger than this need --confirm-group-size
 
-[stacks]
-# Stacks are auto-discovered from `docker ps` via the com.docker.compose.project /
-# com.docker.compose.project.config_files labels Compose v2 already sets on every container.
-# This section only exists for exceptions:
-exclude = ["scratch-test-stack"]
+# Stacks are opt-in: only stacks with a table here can be backed up. The name is the Compose
+# project name. An empty table is enough; dasbar still locates the stack through the
+# com.docker.compose.project labels Compose v2 sets on every container.
+[stacks.webapp]
 
-[stacks.overrides.legacy-app]
-compose_path = "/opt/legacy-app/docker-compose.yml"   # for a stack not labeled normally
+[stacks.postgres-stack]
+retention = { keep_daily = 14 }                 # optional: overrides [retention].default per key
+
+[stacks.legacy-app]
+compose_path = "/opt/legacy-app/docker-compose.yml"   # optional: for a stack whose labels don't give one
 ```
 
 Notes:
-- No `[stacks.*]` registry is required in the common case — if a stack is up and Compose-managed, dasbar finds it. The registry only overrides or excludes.
-- `[retention.overrides.<stack>]` and `[stacks.overrides.<stack>]` follow the same pattern: default applies to everything, override sections are keyed by stack name and only need to specify what differs.
+- A stack that isn't listed under `[stacks.*]` is never backed up, even if it's running and Compose-managed.
+- Enabling is per stack, but backup groups are all-or-nothing: every member of a group must be enabled. If a stack's group pulls in a stack that isn't (through a shared dataset or an `x-dasbar depends_on`), the run refuses and names it. Silently pausing a stack you didn't opt in, or silently leaving it out of the snapshot, would each break a guarantee.
+- A stack table only specifies what differs from the defaults (`retention` merges key by key over `[retention].default`).
+- A local repo needs no special mode: restic accepts a plain directory path as the repo location. The password file is still required. When dasbar runs in a container, the directory must be bind-mounted into it.
 - Nothing here duplicates state that restic/ZFS/Docker already own — this file is exclusively dasbar's own operating parameters, per **Local state & configuration** in `architecture.md`.
 
 ## CLI command reference
@@ -64,13 +67,17 @@ Global flags on every command: `--config PATH` (default `/etc/dasbar/config.toml
 ```mermaid
 flowchart TD
     A["dasbar backup &lt;stack&gt;"] --> B[Load + validate config.toml]
-    B --> C["Discover stack via Compose labels\n(or stacks.overrides) → StackDescriptor"]
+    B --> B2{"Stack has a\n[stacks.&lt;name&gt;] table?"}
+    B2 -- No --> B3["Refuse: stack is not enabled in config"]
+    B2 -- Yes --> C["Discover stack via Compose labels\n(or its compose_path) → StackDescriptor"]
     C --> D[Resolve each volume's real host path]
     D --> E{Path is exactly\na ZFS dataset mountpoint?}
     E -- No --> E1["Fail loudly:\npath is a subdirectory of a shared dataset"]
     E -- Yes --> F["groups.py: scan host for dataset-sharing\n+ declared x-dasbar depends_on"]
     F --> G[Compute BackupGroup transitive closure]
-    G --> H{Group size over\nconfig threshold?}
+    G --> G2{Every group member\nenabled in config?}
+    G2 -- No --> G3["Refuse: name the members\nthat are not enabled"]
+    G2 -- Yes --> H{Group size over\nconfig threshold?}
     H -- "Yes, no --confirm-group-size" --> H1["Abort:\nrerun with --confirm-group-size"]
     H -- "No / confirmed" --> I["state.py: write journal entry\n(pre-pause)"]
     I --> J["docker_ctl: pause every container\nin every group member"]

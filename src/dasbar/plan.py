@@ -5,11 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from dasbar.config import Config
 from dasbar.groups import compute_group
 from dasbar.models import BackupGroup, StackDescriptor, VolumeMount
 from dasbar.snapshot import DatasetMatch, SnapshotBackend
-
-DEFAULT_CONFIRM_SIZE_THRESHOLD = 5
 
 
 @dataclass
@@ -46,8 +45,8 @@ def build_plan(
     target: str,
     stacks: dict[str, StackDescriptor],
     backend: SnapshotBackend,
+    config: Config,
     confirm_group_size: bool = False,
-    size_threshold: int = DEFAULT_CONFIRM_SIZE_THRESHOLD,
 ) -> BackupPlan:
     warnings: list[str] = []
     zfs_checked = False
@@ -72,7 +71,11 @@ def build_plan(
     group = compute_group(target, stacks, share_key)
 
     volumes: list[VolumePlan] = []
-    blockers: list[str] = []
+    blockers: list[str] = [
+        f"{m} is not enabled in config (add a [stacks.{m}] table)"
+        for m in group.members
+        if m not in config.stacks
+    ]
     for member in group.members:
         for v in stacks[member].volumes:
             match = matches.get(v.source)
@@ -111,6 +114,7 @@ def build_plan(
         blockers=blockers,
         warnings=warnings,
     )
+    size_threshold = config.groups.confirm_size_threshold
     if len(plan.running_containers) > size_threshold and not confirm_group_size:
         plan.blockers.append(
             f"group would pause {len(plan.running_containers)} containers (threshold "

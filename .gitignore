@@ -4,3 +4,5 @@ __pycache__/
 .pytest_cache/
 build/
 testing/stacks/*/data/
+testing/repo/*
+!testing/repo/.gitkeep

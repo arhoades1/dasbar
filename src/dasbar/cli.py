@@ -7,10 +7,13 @@ subcommand is a stub until its corresponding implementation phase
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import docker
 import typer
 
 from dasbar import __version__
+from dasbar.config import Config, ConfigError, check_config, load_config
 from dasbar.discovery import discover_all
 from dasbar.plan import build_plan, render_plan
 from dasbar.snapshot.zfs_backend import ZFSBackend
@@ -33,6 +36,14 @@ def _not_implemented(command: str, phase: str) -> None:
     raise typer.Exit(code=1)
 
 
+def _load(ctx: typer.Context) -> Config:
+    try:
+        return load_config(ctx.obj["config_path"])
+    except ConfigError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+
 def _version_callback(value: bool) -> None:
     if value:
         typer.echo(f"dasbar {__version__}")
@@ -41,8 +52,9 @@ def _version_callback(value: bool) -> None:
 
 @app.callback()
 def main(
-    config: str = typer.Option(
-        "/etc/dasbar/config.toml", "--config", help="Path to config.toml."
+    ctx: typer.Context,
+    config: Path = typer.Option(
+        Path("/etc/dasbar/config.toml"), "--config", help="Path to config.toml."
     ),
     verbose: bool = typer.Option(False, "-v", "--verbose", help="Enable verbose logging."),
     version: bool = typer.Option(
@@ -54,24 +66,26 @@ def main(
     ),
 ) -> None:
     """Global options shared by every subcommand."""
+    ctx.obj = {"config_path": config, "verbose": verbose}
 
 
 @app.command()
 def backup(
+    ctx: typer.Context,
     stack: str = typer.Argument(..., help="Name of the Compose stack to back up."),
     dry_run: bool = typer.Option(False, "--dry-run"),
     confirm_group_size: bool = typer.Option(False, "--confirm-group-size"),
 ) -> None:
     """Pause, snapshot, and back up a stack (and its coordinated group)."""
     if dry_run:
-        _dry_run_backup(stack, confirm_group_size)
+        _dry_run_backup(_load(ctx), stack, confirm_group_size)
         return
     _not_implemented("backup", "Phase 8")
 
 
-def _dry_run_backup(stack: str, confirm_group_size: bool) -> None:
+def _dry_run_backup(config: Config, stack: str, confirm_group_size: bool) -> None:
     try:
-        stacks = discover_all(docker.from_env())
+        stacks = discover_all(docker.from_env(), config.compose_paths())
     except docker.errors.DockerException as exc:
         typer.secho(f"Cannot talk to Docker: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
@@ -85,7 +99,7 @@ def _dry_run_backup(stack: str, confirm_group_size: bool) -> None:
         )
         raise typer.Exit(code=1)
 
-    plan = build_plan(stack, stacks, ZFSBackend(), confirm_group_size)
+    plan = build_plan(stack, stacks, ZFSBackend(), config, confirm_group_size)
     typer.echo(render_plan(plan))
     if plan.blockers:
         raise typer.Exit(code=1)
@@ -143,9 +157,22 @@ def recover(
 
 
 @config_app.command("validate")
-def config_validate() -> None:
+def config_validate(ctx: typer.Context) -> None:
     """Load config.toml against the schema and report errors."""
-    _not_implemented("config validate", "Phase 1")
+    config = _load(ctx)
+    path = ctx.obj["config_path"]
+    typer.echo(f"{path}: valid")
+    kind = "local" if config.repo.local_path else "remote"
+    typer.echo(f"  repo: {config.repo.location} ({kind})")
+    typer.echo(f"  group size threshold: {config.groups.confirm_size_threshold}")
+    typer.echo(f"  enabled stacks: {', '.join(config.stacks) or 'none'}")
+    for name in config.stacks:
+        r = config.retention_for(name)
+        typer.echo(
+            f"    {name}: keep daily={r.keep_daily} weekly={r.keep_weekly} monthly={r.keep_monthly}"
+        )
+    for warning in check_config(config, path):
+        typer.secho(f"  warning: {warning}", fg=typer.colors.YELLOW)
 
 
 if __name__ == "__main__":

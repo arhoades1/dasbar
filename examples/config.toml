@@ -3,6 +3,9 @@
 # adjust for your environment. See docs/cli-and-config.md for the full schema.
 
 [repo]
+# Any restic repo string. A plain path is a local repo, handy for testing
+# (bind-mount it into the container if you run dasbar in Docker):
+#   location = "/srv/backups/dasbar"
 location = "sftp:backup-host:/repos/dasbar"
 password_file = "/etc/dasbar/restic-password"
 
@@ -17,11 +20,12 @@ archive_size_limit_mb = 2048
 [retention]
 default = { keep_daily = 7, keep_weekly = 4, keep_monthly = 6 }
 
-[retention.overrides.postgres-stack]
-keep_daily = 14
-
 [groups]
 confirm_size_threshold = 5
 
-[stacks]
-exclude = ["scratch-test-stack"]
+# Stacks are opt-in: only stacks with a table here can be backed up. Every
+# member of a backup group must be listed, or the run refuses.
+[stacks.webapp]
+
+[stacks.postgres-stack]
+retention = { keep_daily = 14 }
