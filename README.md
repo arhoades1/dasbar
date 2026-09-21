@@ -30,7 +30,7 @@ docker compose run --rm dasbar --version
 docker compose run --rm dasbar backup my-stack --dry-run
 ```
 
-`backup` reads `/etc/dasbar/config.toml` from the host (see Configuration below); `--version` doesn't need it.
+`backup` and `config validate` read their settings from environment variables (see Configuration below); put them in a `.env` file next to the compose file (see [.env.example](.env.example)). `--version` needs none.
 
 dasbar is a CLI, not a service; this compose file runs one command per `run`. (The Arcane test runner instead idles so you can shell in.) For scheduled backups, run the same `docker compose run` line from host cron, once per backup group (not once per member stack).
 
@@ -44,7 +44,7 @@ To run without Docker group membership issues, add yourself to the group once: `
 
 ## Commands
 
-Global flags on every command: `--config PATH` (default `/etc/dasbar/config.toml`), `-v/--verbose`, `--version`.
+Global flags on every command: `--config PATH` (optional config file; default `/etc/dasbar/config.toml`, also `DASBAR_CONFIG`), `-v/--verbose`, `--version`.
 
 | Command | Status | Description |
 |---|---|---|
@@ -55,7 +55,8 @@ Global flags on every command: `--config PATH` (default `/etc/dasbar/config.toml
 | `dasbar verify <stack>` | stub | Checks repo integrity and manifests; `--deep` does a scratch restore and boot |
 | `dasbar inspect <stack>` | stub | Read-only view of the resolved stack, dataset mapping and backup group |
 | `dasbar recover` | stub | Unpauses containers and cleans up snapshots left by a killed run |
-| `dasbar config validate` | implemented | Validates `config.toml` against the schema and checks the password file, local repo directory and file mode |
+| `dasbar stacks` | implemented | Lists the Compose stacks on this host and whether each is enabled for backup (`dasbar.enable`) |
+| `dasbar config validate` | implemented | Validates the effective settings (environment variables over the optional config file) and checks the password file and local repo directory |
 
 ### `backup --dry-run`
 
@@ -63,27 +64,35 @@ Global flags on every command: `--config PATH` (default `/etc/dasbar/config.toml
 dasbar backup <stack> --dry-run [--confirm-group-size]
 ```
 
-Loads the config, discovers the stack from its Compose labels, works out its backup group, and prints:
+Loads the settings, discovers the stack and its `dasbar.*` labels from Docker, works out its backup group, and prints:
 
-- **Group:** the member stacks, and why each is linked (shared host path/dataset, or a declared `x-dasbar depends_on`)
+- **Group:** the member stacks, and why each is linked (shared host path/dataset, or a declared `dasbar.depends_on` label)
 - **Volumes:** each volume's host path and, when ZFS is available, its dataset
 - **Steps:** what a real run would do, in order
 - **Warnings and blockers:** anything that would make a real run refuse to proceed
 
-It exits 1 if there are blockers: a stack in the group that isn't enabled in the config, a volume inside a dataset rather than at its root, a volume not on any dataset, or a group larger than `groups.confirm_size_threshold` (override with `--confirm-group-size`).
+It exits 1 if there are blockers: a stack in the group that isn't enabled (`dasbar.enable`), a bad or unknown `dasbar.*` label, a `dasbar.depends_on` naming a stack that isn't running anywhere, a volume inside a dataset rather than at its root, a volume not on any dataset, or a group larger than `groups.confirm_size_threshold` (override with `--confirm-group-size`).
 
 Without ZFS, dataset checks are skipped, and stacks are only grouped by identical host path.
 
-### Declaring dependencies
+### Per-stack settings: labels
 
-Consistency links that can't be detected from the filesystem are declared in the stack's compose file:
+Everything specific to a stack is a `dasbar.*` label on any service in its compose file:
 
 ```yaml
-x-dasbar:
-  depends_on: [postgres-shared]
+services:
+  db:
+    labels:
+      dasbar.enable: "true"                   # opt in: stacks without this are never touched
+      dasbar.depends_on: "postgres-shared"    # stacks that must be backed up jointly with this one
+      dasbar.retention.keep_daily: "14"       # optional; also keep_weekly, keep_monthly
 ```
 
-Backing up either stack then pulls in the other. dasbar reads this from the compose file path Docker recorded for the stack, so that file must be readable from wherever dasbar runs.
+- **Opt-in:** only stacks with `dasbar.enable: "true"` are backed up, and every stack in a backup group must be enabled, or the run refuses and names the one that isn't. `dasbar stacks` shows what is enabled.
+- **Dependencies:** `dasbar.depends_on` is a comma-separated list of stack (Compose project) names, and backing up either stack then pulls in the other. If a named stack has no containers on the host, the backup refuses rather than proceeding with an incomplete group.
+- **Strict:** any other `dasbar.*` label is an error, so a typo can't silently drop a dependency.
+
+dasbar reads these through the Docker API, like everything else it discovers, so it works the same however the stack was deployed (Arcane, Portainer, Dockge or `docker compose`) and never needs access to compose files. Labels are set when a container is created, so a change takes effect after the stack is redeployed.
 
 ## Trying it locally
 
@@ -96,7 +105,7 @@ docker compose -f docker-compose.yml -f docker-compose.test.yml \
 testing/stacks.sh down
 ```
 
-[docker-compose.test.yml](docker-compose.test.yml) swaps in the test config, mounts the local repo directory, and mounts the test stacks' compose files at the same absolute path Docker recorded, so the `x-dasbar` declaration can be read. Without it the dry run warns that it couldn't check.
+[docker-compose.test.yml](docker-compose.test.yml) sets restic's environment variables to use a local repo in `testing/repo/`.
 
 ## Testing on a ZFS host
 
@@ -118,7 +127,7 @@ zfs create -p tank/dasbar-test/cache/redis
 | `cache/redis` | `dasbar-test-cache` and `dasbar-test-sibling` | two stacks on one dataset, so they must form a group |
 | *(none: `subdir/inner` is a plain directory in `tank/dasbar-test`)* | `dasbar-test-subdir` | the misconfigured case: a volume inside a dataset instead of at its root |
 
-`dasbar-test-app` also declares `x-dasbar depends_on` the cache stack, which covers the declared-dependency link.
+`dasbar-test-app` also carries a `dasbar.depends_on: dasbar-test-cache` label, which covers the declared-dependency link.
 
 **2. Start the stacks** from the repo root:
 
@@ -145,7 +154,7 @@ Expected:
 - `dasbar-test-app`: a group of `app`, `cache` and `sibling`, with the cache/sibling link reported as `share dataset tank/dasbar-test/cache/redis`, every volume on its own dataset, and no blockers (exit 0).
 - `dasbar-test-subdir`: a blocker saying the volume is a subdirectory of dataset `tank/dasbar-test` (exit 1).
 
-`config validate` will warn that `testing/config/config.toml` isn't mode 0600, because git doesn't preserve permissions. `chmod 600 testing/config/*` clears it. Nothing writes to the pool yet except the stacks' own data: snapshots aren't implemented, so the dry run only reads dataset properties.
+Nothing writes to the pool yet except the stacks' own data: snapshots aren't implemented, so the dry run only reads dataset properties.
 
 ## Running the test stacks from Arcane
 
@@ -153,7 +162,7 @@ Arcane deploys one compose file per project from a git repo, so the test stacks 
 
 **1. Add this repo** as a git source in Arcane (branch `main`).
 
-**2. Create four projects** from these compose paths, one env value each. Name each project exactly as shown: dasbar finds stacks by their Compose project name, and both the config and `x-dasbar depends_on` use these names.
+**2. Create four projects** from these compose paths, one env value each. Name each project exactly as shown: dasbar finds stacks by their Compose project name, and `dasbar.depends_on` uses these names.
 
 | Project name | Compose path |
 |---|---|
@@ -170,14 +179,11 @@ DASBAR_TEST_DATA=/mnt/tank/dasbar-test
 
 The stacks refuse to deploy without it, on purpose, rather than falling back to a relative path inside Arcane's own directory.
 
-**3. Create a fifth project** from `testing/dasbar-runner/docker-compose.yml`, named `dasbar-test-runner`, with the env from [testing/dasbar-runner/.env.example](testing/dasbar-runner/.env.example):
+**3. Create a fifth project** from `testing/dasbar-runner/docker-compose.yml`, named `dasbar-test-runner`, with the env from [testing/dasbar-runner/.env.example](testing/dasbar-runner/.env.example), which is one variable:
 
 | Variable | Meaning |
 |---|---|
 | `DASBAR_TEST_REPO` | existing host directory for the local backup repo |
-| `DASBAR_TEST_COMPOSE_DIR` | where Arcane keeps project compose files on the host, so dasbar can read the `x-dasbar` declarations; mounted at the same path in the container |
-
-Find `DASBAR_TEST_COMPOSE_DIR` from the `com.docker.compose.project.config_files` label on a running test container (Arcane's container view, or `docker inspect`), and use the directory that holds the per-project folders.
 
 The runner container idles (named `dasbar-runner`) so you can shell in and run dasbar by hand, from Arcane's container terminal or on the host:
 
@@ -188,29 +194,30 @@ dasbar backup dasbar-test-app --dry-run
 dasbar backup dasbar-test-subdir --dry-run
 ```
 
-It pulls the image from the Gitea registry (`git.bippythefrog.com/arhoades/dasbar:latest`), so that image must be published first (see below); if the package is private, add registry credentials for `git.bippythefrog.com` in Arcane's registry settings. Its inline config needs Compose 2.23.1 or newer.
+It pulls the image from the Gitea registry (`git.bippythefrog.com/arhoades/dasbar:latest`), so that image must be published first (see below); if the package is private, add registry credentials for `git.bippythefrog.com` in Arcane's registry settings.
 
-If the dry run says `No Compose stack named ... Discovered stacks: ...`, Arcane named a project differently from what's expected: rename it to match the list. If it warns that a compose file "is not readable", `DASBAR_TEST_COMPOSE_DIR` is wrong.
+If the dry run says `No Compose stack named ... Discovered stacks: ...`, Arcane named a project differently from what's expected: rename it to match the list. If it refuses because a `dasbar.depends_on` names a stack that wasn't found, that stack isn't deployed yet, or its project name differs from the label.
 
 ## Publishing the image
 
-Arcane pulls the image rather than building it, so it has to be in the registry. Log in once (`docker login git.bippythefrog.com`, using a Gitea token with `write:package`), then after any code change:
-
-```
-docker build -t git.bippythefrog.com/arhoades/dasbar:latest .
-docker push git.bippythefrog.com/arhoades/dasbar:latest
-```
-
-Redeploy the runner project afterwards; Arcane may need to be told to pull the new `latest`.
+Arcane pulls the image rather than building it, so it has to be pushed to the Gitea registry after any code change. See [docs/development.md](docs/development.md) for the login, build, push and deploy steps.
 
 ## Configuration
 
-Copy [examples/config.toml](examples/config.toml) to `/etc/dasbar/config.toml` (mode `0600`) and check it with `dasbar config validate`. The full schema is in [docs/cli-and-config.md](docs/cli-and-config.md). Two things to know:
+**Global settings** are environment variables; put them in a `.env` file for compose (see [.env.example](.env.example)) or your stack manager's env editor. The repo uses restic's own names, so an existing restic setup works unchanged:
 
-- **Stacks are opt-in.** Only stacks with a `[stacks.<name>]` table can be backed up, and every stack in a backup group must be enabled, or the run refuses and names the missing one.
-- **Local repos work.** `repo.location` takes any restic repo string, so a plain directory like `/srv/backups/dasbar` is a local repo. A password file is still required, and in Docker the directory must be bind-mounted in.
+| Variable | Meaning |
+|---|---|
+| `RESTIC_REPOSITORY` | the restic repo; a plain path like `/srv/backups/dasbar` is a local repo (bind-mount it in Docker) |
+| `RESTIC_PASSWORD_FILE` or `RESTIC_PASSWORD_COMMAND` | how to get the repo password (exactly one). An inline `RESTIC_PASSWORD` is deliberately not supported |
+| `DASBAR_RETENTION_KEEP_DAILY` / `_WEEKLY` / `_MONTHLY` | default retention (7 / 4 / 6) |
+| `DASBAR_GROUPS_CONFIRM_SIZE_THRESHOLD` | groups pausing more containers than this need `--confirm-group-size` (default 5) |
 
-The test stacks use [testing/config/config.toml](testing/config/config.toml), which points at a local repo in `testing/repo/`.
+The full list, and an optional TOML file that holds the same settings (environment variables override it), are in [docs/cli-and-config.md](docs/cli-and-config.md) and [examples/config.toml](examples/config.toml). Check the result with `dasbar config validate`.
+
+**Per-stack settings** are the labels described above, not part of this configuration.
+
+The test setup uses a local repo at `testing/repo/` with a throwaway password command; see [docker-compose.test.yml](docker-compose.test.yml).
 
 ## Tests
 

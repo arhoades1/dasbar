@@ -4,51 +4,76 @@ Companion to `architecture.md`. That file explains *why* the system is shaped th
 
 ## Configuration
 
-`/etc/dasbar/config.toml`, loaded and validated by `config.py` (Pydantic, same approach as every other schema in this tool). Mode `0600` — it references secret locations even though it never holds secrets inline.
+There are two kinds of settings, kept in different places:
+
+- **Global settings** (where backups go, defaults) are **environment variables**, loaded and validated by `config.py` (Pydantic, same approach as every other schema in this tool). An **optional** `/etc/dasbar/config.toml` (or `--config PATH` / `DASBAR_CONFIG`) can hold the same settings; environment variables override it, and dasbar runs with no file at all.
+- **Per-stack settings** are **`dasbar.*` labels** on the stack's own containers.
+
+### Global settings
+
+| Environment variable | TOML key | Default | Meaning |
+|---|---|---|---|
+| `RESTIC_REPOSITORY` | `repo.location` | required | Any restic repository string. An absolute path is a local repo, e.g. for testing |
+| `RESTIC_PASSWORD_FILE` | `repo.password_file` | | Path to the repo password file |
+| `RESTIC_PASSWORD_COMMAND` | `repo.password_command` | | Command that prints the password. Exactly one of file/command is required |
+| `DASBAR_SNAPSHOT_TAG_PREFIX` | `snapshot.tag_prefix` | `dasbar` | zfs tag: `<dataset>@dasbar-<stack>-<timestamp>` |
+| `DASBAR_RESTORE_DATASET_ROOT` | `snapshot.restore_dataset_root` | unset | `restore` creates fresh datasets under here |
+| `DASBAR_IMAGES_ARCHIVE_BY_DEFAULT` | `images.archive_by_default` | `true` | `docker save` into the backup, not just a digest pin |
+| `DASBAR_IMAGES_ARCHIVE_SIZE_LIMIT_MB` | `images.archive_size_limit_mb` | `2048` | Above this, fall back to digest-pull unless overridden |
+| `DASBAR_RETENTION_KEEP_DAILY` / `_WEEKLY` / `_MONTHLY` | `retention.keep_daily` / `keep_weekly` / `keep_monthly` | `7` / `4` / `6` | Default retention for every stack |
+| `DASBAR_GROUPS_CONFIRM_SIZE_THRESHOLD` | `groups.confirm_size_threshold` | `5` | Backup groups pausing more containers than this need `--confirm-group-size` |
+
+The optional file looks like this ([examples/config.toml](../examples/config.toml)):
 
 ```toml
 [repo]
-# Any restic repository string. An absolute path is a local repo, e.g. for testing:
-#   location = "/srv/backups/dasbar"
 location = "sftp:backup-host:/repos/dasbar"
 password_file = "/etc/dasbar/restic-password"   # or password_command = "..."
 
-[snapshot]
-tag_prefix = "dasbar"                           # zfs tag: <dataset>@dasbar-<stack>-<timestamp>
-restore_dataset_root = "pool/dasbar-restore"    # `restore` creates fresh datasets under here
-
-[images]
-archive_by_default = true                       # docker save into the backup, not just a digest pin
-archive_size_limit_mb = 2048                    # above this, fall back to digest-pull unless overridden
-
 [retention]
-default = { keep_daily = 7, keep_weekly = 4, keep_monthly = 6 }
+keep_daily = 7
+keep_weekly = 4
+keep_monthly = 6
 
 [groups]
-confirm_size_threshold = 5                      # backup groups larger than this need --confirm-group-size
-
-# Stacks are opt-in: only stacks with a table here can be backed up. The name is the Compose
-# project name. An empty table is enough; dasbar still locates the stack through the
-# com.docker.compose.project labels Compose v2 sets on every container.
-[stacks.webapp]
-
-[stacks.postgres-stack]
-retention = { keep_daily = 14 }                 # optional: overrides [retention].default per key
-
-[stacks.legacy-app]
-compose_path = "/opt/legacy-app/docker-compose.yml"   # optional: for a stack whose labels don't give one
+confirm_size_threshold = 5
 ```
 
 Notes:
-- A stack that isn't listed under `[stacks.*]` is never backed up, even if it's running and Compose-managed.
-- Enabling is per stack, but backup groups are all-or-nothing: every member of a group must be enabled. If a stack's group pulls in a stack that isn't (through a shared dataset or an `x-dasbar depends_on`), the run refuses and names it. Silently pausing a stack you didn't opt in, or silently leaving it out of the snapshot, would each break a guarantee.
-- A stack table only specifies what differs from the defaults (`retention` merges key by key over `[retention].default`).
-- A local repo needs no special mode: restic accepts a plain directory path as the repo location. The password file is still required. When dasbar runs in a container, the directory must be bind-mounted into it.
-- Nothing here duplicates state that restic/ZFS/Docker already own — this file is exclusively dasbar's own operating parameters, per **Local state & configuration** in `architecture.md`.
+- Empty environment variables are ignored. An environment-supplied password source replaces the file's, instead of clashing with it.
+- `RESTIC_PASSWORD` (an inline secret) is deliberately not supported. Use a file or a command. If the file exists, keep it mode `0600`.
+- A local repo needs no special mode: restic accepts a plain directory path. The password source is still required. When dasbar runs in a container, the directory must be bind-mounted into it.
+- Unknown keys are errors, so a misspelled setting can't be silently ignored, and errors name the environment variable that would fix them.
+- Nothing here duplicates state that restic/ZFS/Docker already own — these are exclusively dasbar's own operating parameters, per **Local state & configuration** in `architecture.md`.
+
+### Per-stack labels
+
+Set on any service of the stack in its compose file; values are merged across the stack's containers.
+
+```yaml
+services:
+  db:
+    labels:
+      dasbar.enable: "true"
+      dasbar.depends_on: "postgres-shared,redis-shared"
+      dasbar.retention.keep_daily: "14"
+```
+
+| Label | Meaning |
+|---|---|
+| `dasbar.enable` | `"true"` opts the stack in (also `1`, `yes`, `on`; case-insensitive). Without it the stack is never backed up. Conflicting values across containers are an error |
+| `dasbar.depends_on` | Comma-separated stack (Compose project) names that must be backed up jointly with this one. A name that matches no stack on the host is an error |
+| `dasbar.retention.keep_daily` / `keep_weekly` / `keep_monthly` | Whole number, 0 or more; overrides the global default for this stack, key by key |
+
+Notes:
+- The name is the Compose project name, which is whatever the stack manager deployed it as (`dasbar stacks` shows the names dasbar sees).
+- Backup groups are all-or-nothing: every member of a group must be enabled. If a stack's group pulls in a stack that isn't (through a shared dataset or a `dasbar.depends_on` label), the run refuses and names it. Silently pausing a stack you didn't opt in, or silently leaving it out of the snapshot, would each break a guarantee.
+- Any other `dasbar.*` label is rejected, so a typo can't silently drop a dependency, and an unparsable value is an error.
+- Labels are read through the Docker API, so this works the same under Arcane, Portainer, Dockge or plain `docker compose`. They are set when a container is created: a change takes effect after the stack is redeployed.
 
 ## CLI command reference
 
-Global flags on every command: `--config PATH` (default `/etc/dasbar/config.toml`), `-v/--verbose`, `--version`.
+Global flags on every command: `--config PATH` (optional; default `/etc/dasbar/config.toml`, also `DASBAR_CONFIG`), `-v/--verbose`, `--version`.
 
 | Command | Args | Key flags | What it does | Modules touched |
 |---|---|---|---|---|
@@ -58,7 +83,8 @@ Global flags on every command: `--config PATH` (default `/etc/dasbar/config.toml
 | `dasbar verify <stack>` | stack name | `--snapshot ID`, `--deep` | `restic check` + manifest schema validation; `--deep` adds a scratch restore-and-boot | config, backup, manifest, restore |
 | `dasbar inspect <stack>` | stack name | `--json` | Read-only: shows the resolved StackDescriptor, dataset mapping, and computed BackupGroup — no pause, no snapshot | config, discovery, groups |
 | `dasbar recover` | none | `--dry-run`, `--yes` | Finds orphaned journal entries, unpauses the containers they name, destroys orphaned snapshots | state, docker_ctl, snapshot/zfs_backend |
-| `dasbar config validate` | none | — | Loads config.toml against the schema, reports errors, no side effects | config |
+| `dasbar stacks` | none | — | Read-only: lists every Compose stack on the host, whether it is enabled (`dasbar.enable`), and its declared dependencies and label problems | discovery |
+| `dasbar config validate` | none | — | Validates the effective global settings (environment variables over the optional config.toml), reports errors, no side effects | config |
 
 ## End-to-end flows
 
@@ -66,17 +92,17 @@ Global flags on every command: `--config PATH` (default `/etc/dasbar/config.toml
 
 ```mermaid
 flowchart TD
-    A["dasbar backup &lt;stack&gt;"] --> B[Load + validate config.toml]
-    B --> B2{"Stack has a\n[stacks.&lt;name&gt;] table?"}
-    B2 -- No --> B3["Refuse: stack is not enabled in config"]
-    B2 -- Yes --> C["Discover stack via Compose labels\n(or its compose_path) → StackDescriptor"]
+    A["dasbar backup &lt;stack&gt;"] --> B["Load + validate global settings\n(env over optional config.toml)"]
+    B --> B2{"Stack labeled\ndasbar.enable?"}
+    B2 -- No --> B3["Refuse: stack is not enabled"]
+    B2 -- Yes --> C["Discover stack via Compose labels\n(Docker API only) → StackDescriptor"]
     C --> D[Resolve each volume's real host path]
     D --> E{Path is exactly\na ZFS dataset mountpoint?}
     E -- No --> E1["Fail loudly:\npath is a subdirectory of a shared dataset"]
-    E -- Yes --> F["groups.py: scan host for dataset-sharing\n+ declared x-dasbar depends_on"]
+    E -- Yes --> F["groups.py: scan host for dataset-sharing\n+ declared dasbar.depends_on labels"]
     F --> G[Compute BackupGroup transitive closure]
-    G --> G2{Every group member\nenabled in config?}
-    G2 -- No --> G3["Refuse: name the members\nthat are not enabled"]
+    G --> G2{Every group member\nenabled, no label problems,\nno missing dependency?}
+    G2 -- No --> G3["Refuse: name the members\nor labels at fault"]
     G2 -- Yes --> H{Group size over\nconfig threshold?}
     H -- "Yes, no --confirm-group-size" --> H1["Abort:\nrerun with --confirm-group-size"]
     H -- "No / confirmed" --> I["state.py: write journal entry\n(pre-pause)"]
@@ -104,7 +130,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    A["dasbar restore &lt;stack&gt; [--snapshot/--latest/--at]"] --> B[Load config.toml]
+    A["dasbar restore &lt;stack&gt; [--snapshot/--latest/--at]"] --> B[Load global settings]
     B --> C["restic snapshots --tag &lt;stack&gt;:\nresolve target snapshot + manifest sidecar"]
     C --> D{Manifest has\na group_id?}
     D -- Yes --> E["Look up sibling manifests\nsharing that group_id"]
@@ -116,7 +142,7 @@ flowchart TD
     H --> I["restic restore into\nthe fresh dataset(s)"]
     I --> J["Reconstruct compose file,\n.env, secrets from manifest"]
     J --> K["Resolve images:\nload archived tar, or pull by digest"]
-    K --> L["Stack-level topo sort\nby x-dasbar depends_on\n(group restores only)"]
+    K --> L["Stack-level topo sort\nby dasbar.depends_on\n(group restores only)"]
     L --> M["Per stack: service-level topo sort\nby depends_on"]
     M --> N["docker compose up\nin resolved order"]
     N --> O{Healthcheck / readiness\npoll passes per service?}

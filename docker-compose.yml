@@ -11,15 +11,19 @@
 # cron one representative member per coordinated group, not every member
 # independently (see docs/architecture.md, "Coordinated backup groups").
 #
+# Configuration is environment variables. Put them in a `.env` file next to this
+# one (see .env.example); Compose passes the ones below into the container.
+# /etc/dasbar is where a password file (and, optionally, a config.toml) can live.
+#
 # Before running:
 #   sudo mkdir -p /etc/dasbar /var/lib/dasbar
-#   sudo cp examples/config.toml /etc/dasbar/config.toml
+#   cp .env.example .env    # then edit RESTIC_REPOSITORY etc.
 #   echo "<restic repo password>" | sudo tee /etc/dasbar/restic-password
-#   sudo chmod 600 /etc/dasbar/config.toml /etc/dasbar/restic-password
+#   sudo chmod 600 /etc/dasbar/restic-password
 #
 # Local smoke test (no ZFS required):
 #   docker compose run --rm dasbar --version
-#   docker compose run --rm dasbar backup my-stack   # fails past the stub for now anyway
+#   docker compose run --rm dasbar config validate
 
 services:
   dasbar:
@@ -27,10 +31,17 @@ services:
     image: dasbar:latest
     container_name: dasbar
 
+    # Passed through from `.env` / the shell only when set.
+    environment:
+      - RESTIC_REPOSITORY
+      - RESTIC_PASSWORD_FILE
+      - RESTIC_PASSWORD_COMMAND
+      - DASBAR_CONFIG
+
     volumes:
       # Control the host's containers (pause/unpause, inspect).
       - /var/run/docker.sock:/var/run/docker.sock
-      # Static config (config.toml, restic-password) — read-only.
+      # Password file and optional config.toml — read-only.
       - /etc/dasbar:/etc/dasbar:ro
       # In-flight operation journal: must survive container recreation, so a
       # crash mid-run can still be found and cleaned up by `dasbar recover`.

@@ -1,10 +1,7 @@
 # Multi-volume stack (db data + a second db volume) that depends on the cache
-# stack. The x-dasbar declaration means backing up either stack pulls in the
-# other.
+# stack. The dasbar.depends_on label means backing up either stack pulls in the
+# other. It also overrides the daily retention, to exercise per-stack settings.
 name: dasbar-test-app
-
-x-dasbar:
-  depends_on: [dasbar-test-cache]
 
 services:
   web:
@@ -13,6 +10,10 @@ services:
       - ${DASBAR_TEST_DATA:?set DASBAR_TEST_DATA, see .env.example}/app/html:/usr/share/nginx/html
   db:
     image: postgres:16-alpine
+    labels:
+      dasbar.enable: "true"
+      dasbar.depends_on: dasbar-test-cache
+      dasbar.retention.keep_daily: "14"
     environment:
       POSTGRES_PASSWORD: test
     volumes:

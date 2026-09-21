@@ -13,7 +13,13 @@ import docker
 import typer
 
 from dasbar import __version__
-from dasbar.config import Config, ConfigError, check_config, load_config
+from dasbar.config import (
+    DEFAULT_CONFIG_PATH,
+    Config,
+    ConfigError,
+    check_config,
+    load_config,
+)
 from dasbar.discovery import discover_all
 from dasbar.plan import build_plan, render_plan
 from dasbar.snapshot.zfs_backend import ZFSBackend
@@ -38,7 +44,7 @@ def _not_implemented(command: str, phase: str) -> None:
 
 def _load(ctx: typer.Context) -> Config:
     try:
-        return load_config(ctx.obj["config_path"])
+        return load_config(ctx.obj["config_path"], must_exist=ctx.obj["config_explicit"])
     except ConfigError as exc:
         typer.secho(str(exc), fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
@@ -54,7 +60,10 @@ def _version_callback(value: bool) -> None:
 def main(
     ctx: typer.Context,
     config: Path = typer.Option(
-        Path("/etc/dasbar/config.toml"), "--config", help="Path to config.toml."
+        None,
+        "--config",
+        envvar="DASBAR_CONFIG",
+        help=f"Optional config.toml (default {DEFAULT_CONFIG_PATH}); environment variables override it.",
     ),
     verbose: bool = typer.Option(False, "-v", "--verbose", help="Enable verbose logging."),
     version: bool = typer.Option(
@@ -66,7 +75,11 @@ def main(
     ),
 ) -> None:
     """Global options shared by every subcommand."""
-    ctx.obj = {"config_path": config, "verbose": verbose}
+    ctx.obj = {
+        "config_path": config or DEFAULT_CONFIG_PATH,
+        "config_explicit": config is not None,
+        "verbose": verbose,
+    }
 
 
 @app.command()
@@ -85,7 +98,7 @@ def backup(
 
 def _dry_run_backup(config: Config, stack: str, confirm_group_size: bool) -> None:
     try:
-        stacks = discover_all(docker.from_env(), config.compose_paths())
+        stacks = discover_all(docker.from_env())
     except docker.errors.DockerException as exc:
         typer.secho(f"Cannot talk to Docker: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
@@ -103,6 +116,27 @@ def _dry_run_backup(config: Config, stack: str, confirm_group_size: bool) -> Non
     typer.echo(render_plan(plan))
     if plan.blockers:
         raise typer.Exit(code=1)
+
+
+@app.command()
+def stacks() -> None:
+    """List the Compose stacks on this host and whether each is enabled for backup."""
+    try:
+        found = discover_all(docker.from_env())
+    except docker.errors.DockerException as exc:
+        typer.secho(f"Cannot talk to Docker: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+    if not found:
+        typer.echo("No Compose stacks found.")
+        return
+    width = max(len(n) for n in found)
+    for name, s in found.items():
+        running = sum(c.running for c in s.containers)
+        state = "enabled " if s.enabled else "disabled"
+        extra = f"  depends_on: {', '.join(s.declared_depends_on)}" if s.declared_depends_on else ""
+        typer.echo(f"{name:<{width}}  {state}  {running}/{len(s.containers)} running{extra}")
+        for problem in s.label_problems:
+            typer.secho(f"{'':<{width}}  ! {problem}", fg=typer.colors.YELLOW)
 
 
 @app.command()
@@ -158,19 +192,17 @@ def recover(
 
 @config_app.command("validate")
 def config_validate(ctx: typer.Context) -> None:
-    """Load config.toml against the schema and report errors."""
+    """Check the effective configuration (environment variables over the optional config.toml)."""
     config = _load(ctx)
     path = ctx.obj["config_path"]
-    typer.echo(f"{path}: valid")
+    source = str(path) if path.exists() else f"{path} (not present)"
+    typer.echo(f"configuration valid; config file: {source}")
     kind = "local" if config.repo.local_path else "remote"
     typer.echo(f"  repo: {config.repo.location} ({kind})")
     typer.echo(f"  group size threshold: {config.groups.confirm_size_threshold}")
-    typer.echo(f"  enabled stacks: {', '.join(config.stacks) or 'none'}")
-    for name in config.stacks:
-        r = config.retention_for(name)
-        typer.echo(
-            f"    {name}: keep daily={r.keep_daily} weekly={r.keep_weekly} monthly={r.keep_monthly}"
-        )
+    r = config.retention
+    typer.echo(f"  default retention: daily={r.keep_daily} weekly={r.keep_weekly} monthly={r.keep_monthly}")
+    typer.echo("  stacks are enabled per stack with the dasbar.enable label (see `dasbar stacks`)")
     for warning in check_config(config, path):
         typer.secho(f"  warning: {warning}", fg=typer.colors.YELLOW)
 

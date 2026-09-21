@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from dasbar.config import Config
+from dasbar.config import Config, RetentionPolicy
 from dasbar.groups import compute_group
 from dasbar.models import BackupGroup, StackDescriptor, VolumeMount
 from dasbar.snapshot import DatasetMatch, SnapshotBackend
@@ -27,6 +27,7 @@ class BackupPlan:
     volumes: list[VolumePlan]
     zfs_checked: bool
     tag: str
+    retention: dict[str, RetentionPolicy]
     blockers: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -71,11 +72,13 @@ def build_plan(
     group = compute_group(target, stacks, share_key)
 
     volumes: list[VolumePlan] = []
-    blockers: list[str] = [
-        f"{m} is not enabled in config (add a [stacks.{m}] table)"
-        for m in group.members
-        if m not in config.stacks
-    ]
+    blockers: list[str] = list(group.missing_dependencies)
+    for m in group.members:
+        blockers += stacks[m].label_problems
+        if not stacks[m].enabled:
+            blockers.append(
+                f'{m} is not enabled (add the label dasbar.enable: "true" to one of its services)'
+            )
     for member in group.members:
         for v in stacks[member].volumes:
             match = matches.get(v.source)
@@ -100,9 +103,6 @@ def build_plan(
             "ZFS is not available here: dataset checks skipped, and stacks sharing a dataset "
             "are only detected when they share an identical host path"
         )
-    warnings += group.warnings
-    for member in group.members:
-        warnings += [f"{member}: {w}" for w in stacks[member].warnings]
 
     plan = BackupPlan(
         target=target,
@@ -111,6 +111,7 @@ def build_plan(
         volumes=volumes,
         zfs_checked=zfs_checked,
         tag=f"dasbar-{target}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}",
+        retention={m: config.retention_for(stacks[m].retention_overrides) for m in group.members},
         blockers=blockers,
         warnings=warnings,
     )
@@ -131,7 +132,11 @@ def render_plan(plan: BackupPlan) -> str:
     for member in plan.group.members:
         s = plan.stacks[member]
         running = sum(c.running for c in s.containers)
-        lines.append(f"  - {member} ({running}/{len(s.containers)} containers running)")
+        r = plan.retention[member]
+        lines.append(
+            f"  - {member} ({running}/{len(s.containers)} containers running; "
+            f"keep daily={r.keep_daily} weekly={r.keep_weekly} monthly={r.keep_monthly})"
+        )
     for link in plan.group.links:
         lines.append(f"      linked: {link}")
 

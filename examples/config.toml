@@ -1,31 +1,29 @@
-# Example dasbar config. Copy to /etc/dasbar/config.toml on the host (the
-# path the docker-compose.yml example bind-mounts into the container) and
-# adjust for your environment. See docs/cli-and-config.md for the full schema.
+# Optional dasbar config file. Everything here can also be set with environment
+# variables, which override this file; dasbar runs fine with no file at all.
+# Copy to /etc/dasbar/config.toml (mode 0600) if you want one, or point
+# DASBAR_CONFIG / --config at it. See docs/cli-and-config.md.
+#
+# Which stacks are backed up, and their dependencies and retention overrides,
+# are NOT set here: they are dasbar.* labels on the stack's own containers.
 
 [repo]
-# Any restic repo string. A plain path is a local repo, handy for testing
-# (bind-mount it into the container if you run dasbar in Docker):
-#   location = "/srv/backups/dasbar"
+# Any restic repo string; a plain path is a local repo, handy for testing.
+# Env: RESTIC_REPOSITORY, RESTIC_PASSWORD_FILE or RESTIC_PASSWORD_COMMAND.
 location = "sftp:backup-host:/repos/dasbar"
 password_file = "/etc/dasbar/restic-password"
 
 [snapshot]
-tag_prefix = "dasbar"
-restore_dataset_root = "pool/dasbar-restore"
+tag_prefix = "dasbar"                        # env: DASBAR_SNAPSHOT_TAG_PREFIX
+restore_dataset_root = "pool/dasbar-restore" # env: DASBAR_RESTORE_DATASET_ROOT
 
 [images]
-archive_by_default = true
-archive_size_limit_mb = 2048
+archive_by_default = true                    # env: DASBAR_IMAGES_ARCHIVE_BY_DEFAULT
+archive_size_limit_mb = 2048                 # env: DASBAR_IMAGES_ARCHIVE_SIZE_LIMIT_MB
 
-[retention]
-default = { keep_daily = 7, keep_weekly = 4, keep_monthly = 6 }
+[retention]                                  # defaults; a stack overrides them with labels
+keep_daily = 7                               # env: DASBAR_RETENTION_KEEP_DAILY
+keep_weekly = 4                              # env: DASBAR_RETENTION_KEEP_WEEKLY
+keep_monthly = 6                             # env: DASBAR_RETENTION_KEEP_MONTHLY
 
 [groups]
-confirm_size_threshold = 5
-
-# Stacks are opt-in: only stacks with a table here can be backed up. Every
-# member of a backup group must be listed, or the run refuses.
-[stacks.webapp]
-
-[stacks.postgres-stack]
-retention = { keep_daily = 14 }
+confirm_size_threshold = 5                   # env: DASBAR_GROUPS_CONFIRM_SIZE_THRESHOLD

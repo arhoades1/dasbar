@@ -1,7 +1,7 @@
 """Computes the coordinated backup group for a stack.
 
 Two things link stacks: sharing a dataset/host path (detected by scanning every
-stack on the host) and an explicit `x-dasbar depends_on` declaration. Membership
+stack on the host) and an explicit `dasbar.depends_on` container label. Membership
 is the transitive closure of both.
 """
 
@@ -37,7 +37,7 @@ def compute_group(
     for stack in stacks.values():
         for dep in stack.declared_depends_on:
             if dep in stacks:
-                link(stack.name, dep, f"{stack.name} declares x-dasbar depends_on {dep}")
+                link(stack.name, dep, f"{stack.name} declares dasbar.depends_on {dep}")
             else:
                 missing.append((stack.name, dep))
 
@@ -53,9 +53,9 @@ def compute_group(
     links = sorted(
         {reason for m in members for n, reason in edges[m].items() if n in member_set}
     )
-    warnings = [
-        f"{name} declares x-dasbar depends_on '{dep}', but no stack named '{dep}' was found"
+    missing_dependencies = [
+        f"{name} declares dasbar.depends_on '{dep}', but no stack named '{dep}' was found"
         for name, dep in missing
         if name in member_set
     ]
-    return BackupGroup(members=members, links=links, warnings=warnings)
+    return BackupGroup(members=members, links=links, missing_dependencies=missing_dependencies)

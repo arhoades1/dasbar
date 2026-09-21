@@ -1,8 +1,11 @@
 from types import SimpleNamespace
 
+import pytest
+
 from dasbar.config import Config
 from dasbar.discovery import (
-    CONFIG_FILES_LABEL,
+    DEPENDS_ON_LABEL,
+    ENABLE_LABEL,
     PROJECT_LABEL,
     SERVICE_LABEL,
     discover_all,
@@ -11,24 +14,25 @@ from dasbar.plan import build_plan, render_plan
 from dasbar.snapshot import DatasetMatch, SnapshotBackend
 
 
-def container(name, project, service, sources, status="running", config_files=""):
+def container(name, project, service, sources, status="running", depends_on=None,
+              enable="true", labels=None):
     mounts = [
         {"Type": "bind", "Source": s, "Destination": f"/mnt{i}"} for i, s in enumerate(sources)
     ]
-    return SimpleNamespace(
-        name=name,
-        status=status,
-        labels={PROJECT_LABEL: project, SERVICE_LABEL: service, CONFIG_FILES_LABEL: config_files},
-        attrs={"Mounts": mounts},
-    )
+    all_labels = {PROJECT_LABEL: project, SERVICE_LABEL: service}
+    if depends_on is not None:
+        all_labels[DEPENDS_ON_LABEL] = depends_on
+    if enable is not None:
+        all_labels[ENABLE_LABEL] = enable
+    all_labels.update(labels or {})
+    return SimpleNamespace(name=name, status=status, labels=all_labels, attrs={"Mounts": mounts})
 
 
-def cfg(*stacks, threshold=5):
+def cfg(threshold=5):
     return Config.model_validate(
         {
             "repo": {"location": "/r", "password_file": "/p"},
             "groups": {"confirm_size_threshold": threshold},
-            "stacks": {name: {} for name in stacks},
         }
     )
 
@@ -61,12 +65,10 @@ class NoZFS(SnapshotBackend):
         raise AssertionError("must not be called when ZFS is unavailable")
 
 
-def test_shared_path_and_declared_dependency_form_one_group(tmp_path):
-    compose = tmp_path / "compose.yml"
-    compose.write_text("x-dasbar:\n  depends_on: [cache]\n")
+def test_shared_path_and_declared_dependency_form_one_group():
     client = FakeClient(
         [
-            container("app-web-1", "app", "web", ["/d/html"], config_files=str(compose)),
+            container("app-web-1", "app", "web", ["/d/html"], depends_on="cache"),
             container("cache-redis-1", "cache", "redis", ["/d/redis"]),
             container("sib-reader-1", "sib", "reader", ["/d/redis"]),
             container("other-x-1", "other", "x", ["/d/other"]),
@@ -75,20 +77,12 @@ def test_shared_path_and_declared_dependency_form_one_group(tmp_path):
     stacks = discover_all(client)
     assert stacks["app"].declared_depends_on == ["cache"]
 
-    plan = build_plan("app", stacks, NoZFS(), cfg("app", "cache", "sib"))
+    plan = build_plan("app", stacks, NoZFS(), cfg())
     assert plan.group.members == ["app", "cache", "sib"]
     assert "other" not in plan.group.members
     assert not plan.blockers
     assert any("ZFS is not available" in w for w in plan.warnings)
     assert "dry run" in render_plan(plan)
-
-
-def test_unreadable_compose_file_warns(tmp_path):
-    client = FakeClient(
-        [container("a-x-1", "a", "x", ["/d/a"], config_files=str(tmp_path / "missing.yml"))]
-    )
-    plan = build_plan("a", discover_all(client), NoZFS(), cfg("a"))
-    assert any("not readable" in w for w in plan.warnings)
 
 
 def test_zfs_subdirectory_volume_is_a_blocker():
@@ -98,7 +92,7 @@ def test_zfs_subdirectory_volume_is_a_blocker():
         ]
     )
     zfs = FakeZFS({"/pool/a": "pool/a", "/pool/shared": "pool/shared"})
-    plan = build_plan("a", discover_all(client), zfs, cfg("a"))
+    plan = build_plan("a", discover_all(client), zfs, cfg())
     assert len(plan.blockers) == 1
     assert "subdirectory of dataset pool/shared" in plan.blockers[0]
     assert "pool/a@" in render_plan(plan)
@@ -111,7 +105,7 @@ def test_shared_dataset_groups_stacks_via_zfs():
             container("b-x-1", "b", "x", ["/pool/one"]),
         ]
     )
-    plan = build_plan("a", discover_all(client), FakeZFS({"/pool/one": "pool/one"}), cfg("a", "b"))
+    plan = build_plan("a", discover_all(client), FakeZFS({"/pool/one": "pool/one"}), cfg())
     assert plan.group.members == ["a", "b"]
     assert "share dataset pool/one" in plan.group.links[0]
 
@@ -119,7 +113,7 @@ def test_shared_dataset_groups_stacks_via_zfs():
 def test_group_size_threshold_blocks_without_confirmation():
     client = FakeClient([container(f"a-x-{i}", "a", "x", []) for i in range(3)])
     stacks = discover_all(client)
-    config = cfg("a", threshold=2)
+    config = cfg(threshold=2)
     assert build_plan("a", stacks, NoZFS(), config).blockers
     assert not build_plan("a", stacks, NoZFS(), config, confirm_group_size=True).blockers
 
@@ -128,21 +122,124 @@ def test_stacks_must_be_enabled_including_group_members():
     client = FakeClient(
         [
             container("a-x-1", "a", "x", ["/d/shared"]),
-            container("b-x-1", "b", "x", ["/d/shared"]),
+            container("b-x-1", "b", "x", ["/d/shared"], enable=None),
         ]
     )
-    stacks = discover_all(client)
-    plan = build_plan("a", stacks, NoZFS(), cfg("a"))
-    assert plan.blockers == ["b is not enabled in config (add a [stacks.b] table)"]
-    assert build_plan("a", stacks, NoZFS(), cfg()).blockers[0].startswith("a is not enabled")
-    assert not build_plan("a", stacks, NoZFS(), cfg("a", "b")).blockers
+    plan = build_plan("a", discover_all(client), NoZFS(), cfg())
+    assert plan.blockers == [
+        'b is not enabled (add the label dasbar.enable: "true" to one of its services)'
+    ]
+
+    only_b = FakeClient([container("b-x-1", "b", "x", [], enable="false")])
+    blockers = build_plan("b", discover_all(only_b), NoZFS(), cfg()).blockers
+    assert blockers[0].startswith("b is not enabled")
 
 
-def test_compose_path_override_replaces_label(tmp_path):
-    override = tmp_path / "override.yml"
-    override.write_text("x-dasbar:\n  depends_on: [other]\n")
-    client = FakeClient([container("a-x-1", "a", "x", [], config_files="/labeled/nope.yml")])
-    stack = discover_all(client, {"a": str(override)})["a"]
-    assert stack.compose_files == [str(override)]
-    assert stack.declared_depends_on == ["other"]
-    assert not stack.warnings
+def test_enable_label_merges_across_containers():
+    one = FakeClient([container("a-x-1", "a", "x", []), container("a-y-1", "a", "y", [], enable=None)])
+    assert discover_all(one)["a"].enabled
+
+    conflict = FakeClient(
+        [container("a-x-1", "a", "x", []), container("a-y-1", "a", "y", [], enable="false")]
+    )
+    stack = discover_all(conflict)["a"]
+    assert not stack.enabled
+    assert any("true" in p and "false" in p for p in stack.label_problems)
+
+
+@pytest.mark.parametrize("value", ["TRUE", " yes ", "1", "on"])
+def test_truthy_enable_values(value):
+    assert discover_all(FakeClient([container("a-x-1", "a", "x", [], enable=value)]))["a"].enabled
+
+
+def test_invalid_enable_value_is_a_problem_and_a_blocker():
+    stacks = discover_all(FakeClient([container("a-x-1", "a", "x", [], enable="maybe")]))
+    assert not stacks["a"].enabled
+    plan = build_plan("a", stacks, NoZFS(), cfg())
+    assert any("invalid value 'maybe'" in b for b in plan.blockers)
+
+
+def test_retention_labels_override_defaults_and_show_in_the_plan():
+    labels = {"dasbar.retention.keep_daily": "14", "dasbar.retention.keep_monthly": "0"}
+    stacks = discover_all(FakeClient([container("a-x-1", "a", "x", [], labels=labels)]))
+    assert stacks["a"].retention_overrides == {"keep_daily": 14, "keep_monthly": 0}
+    plan = build_plan("a", stacks, NoZFS(), cfg())
+    assert plan.retention["a"].keep_daily == 14 and plan.retention["a"].keep_weekly == 4
+    assert "keep daily=14 weekly=4 monthly=0" in render_plan(plan)
+
+
+@pytest.mark.parametrize("value", ["-1", "many", "1.5", ""])
+def test_invalid_retention_value_is_a_blocker(value):
+    labels = {"dasbar.retention.keep_daily": value}
+    stacks = discover_all(FakeClient([container("a-x-1", "a", "x", [], labels=labels)]))
+    assert any("keep_daily" in b for b in build_plan("a", stacks, NoZFS(), cfg()).blockers)
+
+
+def test_conflicting_retention_values_are_a_blocker():
+    client = FakeClient(
+        [
+            container("a-x-1", "a", "x", [], labels={"dasbar.retention.keep_daily": "5"}),
+            container("a-y-1", "a", "y", [], labels={"dasbar.retention.keep_daily": "6"}),
+        ]
+    )
+    assert any("conflicting" in b for b in build_plan("a", discover_all(client), NoZFS(), cfg()).blockers)
+
+
+def test_unknown_dasbar_label_is_a_blocker_so_typos_are_not_silent():
+    labels = {"dasbar.depend_on": "cache"}
+    stacks = discover_all(FakeClient([container("a-x-1", "a", "x", [], labels=labels)]))
+    blockers = build_plan("a", stacks, NoZFS(), cfg()).blockers
+    assert any("unknown label 'dasbar.depend_on'" in b for b in blockers)
+
+
+def test_problems_in_unrelated_stacks_are_ignored():
+    client = FakeClient(
+        [
+            container("a-x-1", "a", "x", ["/d/a"]),
+            container("b-x-1", "b", "x", ["/d/b"], labels={"dasbar.typo": "1"}),
+        ]
+    )
+    assert not build_plan("a", discover_all(client), NoZFS(), cfg()).blockers
+
+
+def test_depends_on_label_parsing_and_merging():
+    client = FakeClient(
+        [
+            container("a-x-1", "a", "x", [], depends_on=" b , c ,, "),
+            container("a-y-1", "a", "y", [], depends_on="c,d"),
+            container("a-z-1", "a", "z", [], depends_on="a"),
+            container("a-w-1", "a", "w", []),
+        ]
+    )
+    assert discover_all(client)["a"].declared_depends_on == ["b", "c", "d"]
+
+
+def test_missing_dependency_is_a_blocker():
+    client = FakeClient([container("a-x-1", "a", "x", [], depends_on="ghost")])
+    plan = build_plan("a", discover_all(client), NoZFS(), cfg())
+    assert plan.blockers == [
+        "a declares dasbar.depends_on 'ghost', but no stack named 'ghost' was found"
+    ]
+
+
+def test_missing_dependency_of_unrelated_stack_is_ignored():
+    client = FakeClient(
+        [
+            container("a-x-1", "a", "x", ["/d/a"]),
+            container("b-x-1", "b", "x", ["/d/b"], depends_on="ghost"),
+        ]
+    )
+    assert not build_plan("a", discover_all(client), NoZFS(), cfg()).blockers
+
+
+def test_stopped_stacks_are_still_dependencies():
+    client = FakeClient(
+        [
+            container("a-x-1", "a", "x", [], depends_on="b"),
+            container("b-x-1", "b", "x", [], status="exited"),
+        ]
+    )
+    plan = build_plan("a", discover_all(client), NoZFS(), cfg())
+    assert plan.group.members == ["a", "b"]
+    assert plan.running_containers == ["a-x-1"]
+    assert not plan.blockers

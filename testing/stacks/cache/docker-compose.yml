@@ -4,5 +4,7 @@ services:
   redis:
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes"]
+    labels:
+      dasbar.enable: "true"
     volumes:
       - ${DASBAR_TEST_DATA:?set DASBAR_TEST_DATA, see .env.example}/cache/redis:/data

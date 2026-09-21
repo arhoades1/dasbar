@@ -20,14 +20,15 @@ class VolumeMount(BaseModel):
 
 class StackDescriptor(BaseModel):
     name: str
-    compose_files: list[str] = Field(default_factory=list)
     containers: list[ContainerInfo] = Field(default_factory=list)
     volumes: list[VolumeMount] = Field(default_factory=list)
     declared_depends_on: list[str] = Field(default_factory=list)
-    warnings: list[str] = Field(default_factory=list)
+    enabled: bool = False
+    retention_overrides: dict[str, int] = Field(default_factory=dict)
+    label_problems: list[str] = Field(default_factory=list)
 
 
 class BackupGroup(BaseModel):
     members: list[str]
     links: list[str] = Field(default_factory=list)
-    warnings: list[str] = Field(default_factory=list)
+    missing_dependencies: list[str] = Field(default_factory=list)

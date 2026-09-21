@@ -1,40 +1,94 @@
-"""Discovers Compose stacks from running/stopped containers via Docker labels."""
+"""Discovers Compose stacks and their dasbar settings, using only the Docker API.
+
+Per-stack settings are `dasbar.*` labels on any of the stack's containers,
+merged across the stack:
+
+  dasbar.enable: "true"                  opt the stack in to backups
+  dasbar.depends_on: "stack-a,stack-b"   stacks that must be backed up jointly
+  dasbar.retention.keep_daily: "14"      per-stack retention override
+                                         (also keep_weekly, keep_monthly)
+"""
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
-
-import yaml
 
 from dasbar.models import ContainerInfo, StackDescriptor, VolumeMount
 
 PROJECT_LABEL = "com.docker.compose.project"
 SERVICE_LABEL = "com.docker.compose.service"
-CONFIG_FILES_LABEL = "com.docker.compose.project.config_files"
+
+LABEL_PREFIX = "dasbar."
+ENABLE_LABEL = "dasbar.enable"
+DEPENDS_ON_LABEL = "dasbar.depends_on"
+RETENTION_PREFIX = "dasbar.retention."
+RETENTION_KEYS = ("keep_daily", "keep_weekly", "keep_monthly")
+
+_TRUE = {"true", "1", "yes", "on"}
+_FALSE = {"false", "0", "no", "off"}
 
 IGNORED_SOURCES = {"/var/run/docker.sock", "/run/docker.sock"}
 
 
-def discover_all(
-    client: Any, compose_paths: dict[str, str] | None = None
-) -> dict[str, StackDescriptor]:
-    compose_paths = compose_paths or {}
+def discover_all(client: Any) -> dict[str, StackDescriptor]:
     by_project: dict[str, list[Any]] = {}
     for container in client.containers.list(all=True, filters={"label": PROJECT_LABEL}):
         by_project.setdefault(container.labels[PROJECT_LABEL], []).append(container)
-    return {
-        name: _describe(name, cs, compose_paths.get(name))
-        for name, cs in sorted(by_project.items())
-    }
+    return {name: _describe(name, cs) for name, cs in sorted(by_project.items())}
 
 
-def _describe(name: str, containers: list[Any], compose_path: str | None) -> StackDescriptor:
+def _describe(name: str, containers: list[Any]) -> StackDescriptor:
     infos: list[ContainerInfo] = []
     volumes: list[VolumeMount] = []
+    depends_on: list[str] = []
+    enable_votes: list[bool] = []
+    retention: dict[str, int] = {}
+    problems: list[str] = []
+
     for c in sorted(containers, key=lambda c: c.name):
         service = c.labels.get(SERVICE_LABEL, c.name)
         infos.append(ContainerInfo(name=c.name, service=service, running=c.status == "running"))
+
+        for key, value in c.labels.items():
+            if not key.startswith(LABEL_PREFIX):
+                continue
+            if key == ENABLE_LABEL:
+                flag = value.strip().lower()
+                if flag in _TRUE:
+                    enable_votes.append(True)
+                elif flag in _FALSE:
+                    enable_votes.append(False)
+                else:
+                    problems.append(
+                        f"{name}: {key} on {c.name} has invalid value {value!r} "
+                        '(use "true" or "false")'
+                    )
+            elif key == DEPENDS_ON_LABEL:
+                for dep in (part.strip() for part in value.split(",")):
+                    if dep and dep != name and dep not in depends_on:
+                        depends_on.append(dep)
+            elif key.startswith(RETENTION_PREFIX) and key[len(RETENTION_PREFIX):] in RETENTION_KEYS:
+                setting = key[len(RETENTION_PREFIX):]
+                try:
+                    number = int(value.strip())
+                    if number < 0:
+                        raise ValueError
+                except ValueError:
+                    problems.append(
+                        f"{name}: {key} on {c.name} has invalid value {value!r} "
+                        "(use a whole number, 0 or more)"
+                    )
+                    continue
+                if retention.setdefault(setting, number) != number:
+                    problems.append(
+                        f"{name}: {key} is set to conflicting values across its containers"
+                    )
+            else:
+                problems.append(
+                    f"{name}: unknown label '{key}' on {c.name} (known: {ENABLE_LABEL}, "
+                    f"{DEPENDS_ON_LABEL}, {RETENTION_PREFIX}keep_daily/keep_weekly/keep_monthly)"
+                )
+
         for m in c.attrs.get("Mounts", []):
             source = m.get("Source")
             if m.get("Type") not in ("bind", "volume") or not source or source in IGNORED_SOURCES:
@@ -50,35 +104,15 @@ def _describe(name: str, containers: list[Any], compose_path: str | None) -> Sta
                 )
             )
 
-    if compose_path:
-        files = [compose_path]
-    else:
-        files = [f for f in containers[0].labels.get(CONFIG_FILES_LABEL, "").split(",") if f]
-    depends_on, warnings = _declared_depends_on(files)
+    if True in enable_votes and False in enable_votes:
+        problems.append(f"{name}: {ENABLE_LABEL} is \"true\" on some containers and false on others")
+
     return StackDescriptor(
         name=name,
-        compose_files=files,
         containers=infos,
         volumes=volumes,
         declared_depends_on=depends_on,
-        warnings=warnings,
+        enabled=bool(enable_votes) and all(enable_votes),
+        retention_overrides=retention,
+        label_problems=sorted(set(problems)),
     )
-
-
-def _declared_depends_on(files: list[str]) -> tuple[list[str], list[str]]:
-    depends_on: list[str] = []
-    warnings: list[str] = []
-    for f in files:
-        path = Path(f)
-        if not path.is_file():
-            warnings.append(
-                f"compose file {f} is not readable from here; "
-                "x-dasbar depends_on was not checked for this stack"
-            )
-            continue
-        data = yaml.safe_load(path.read_text())
-        ext = data.get("x-dasbar") if isinstance(data, dict) else None
-        for dep in (ext or {}).get("depends_on", []):
-            if dep not in depends_on:
-                depends_on.append(dep)
-    return depends_on, warnings

@@ -2,11 +2,10 @@
 # example from Arcane, which takes a single compose file, so nothing is
 # layered). The container idles so you can shell into it and run dasbar by hand:
 #   docker exec -it dasbar-runner bash      (then: dasbar backup <stack> --dry-run)
-# Config is inlined below (keep it in step with testing/config/config.toml)
-# and needs Compose 2.23.1+.
+# Configuration is environment variables only; no config file is needed.
 #
 # The image comes from the Gitea registry. After changing dasbar's code, rebuild
-# and push it (see "Publishing the image" in the README) before redeploying.
+# and push it (see docs/development.md) before redeploying.
 name: dasbar-test-runner
 
 services:
@@ -21,28 +20,9 @@ services:
     # lets `sleep` (PID 1) respond to stop signals instead of a 10s kill delay.
     init: true
     entrypoint: ["sleep", "infinity"]
+    environment:
+      RESTIC_REPOSITORY: /repo
+      RESTIC_PASSWORD_COMMAND: echo dasbar-test-only-password
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${DASBAR_TEST_REPO:?set DASBAR_TEST_REPO, see .env.example}:/repo
-      - ${DASBAR_TEST_COMPOSE_DIR:?set DASBAR_TEST_COMPOSE_DIR, see .env.example}:${DASBAR_TEST_COMPOSE_DIR}:ro
-    configs:
-      - source: dasbar-config
-        target: /etc/dasbar/config.toml
-        mode: 0600
-      - source: restic-password
-        target: /etc/dasbar/restic-password
-        mode: 0600
-
-configs:
-  dasbar-config:
-    content: |
-      [repo]
-      location = "/repo"
-      password_file = "/etc/dasbar/restic-password"
-
-      [stacks.dasbar-test-app]
-      [stacks.dasbar-test-cache]
-      [stacks.dasbar-test-sibling]
-      [stacks.dasbar-test-subdir]
-  restic-password:
-    content: dasbar-test-only-password

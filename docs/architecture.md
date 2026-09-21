@@ -38,42 +38,40 @@ Rather than requiring a fixed naming/layout convention, derive each volume's rea
 Two independent things can force stacks to be backed up together instead of separately; both feed into the same `BackupGroup` concept.
 
 - **Detected**: two or more containers — possibly in different stacks — resolve to the same ZFS dataset (per the exclusivity check above). Found by scanning *every* container/volume on the host at discovery time, not just the target stack, for a mountpoint collision.
-- **Declared**: a stack depends on another for consistency reasons that no filesystem introspection can see — e.g., an app stack calling a shared Postgres stack over the network. This is stated explicitly in the compose file via a Compose `x-` extension field:
+- **Declared**: a stack depends on another for consistency reasons that no filesystem introspection can see — e.g., an app stack calling a shared Postgres stack over the network. This is stated explicitly in the compose file as a container label on any service of the stack (comma-separated stack names, merged across the stack's containers):
   ```yaml
-  x-dasbar:
-    depends_on: [postgres-shared]
+  services:
+    app:
+      labels:
+        dasbar.depends_on: "postgres-shared"
   ```
   This is required rather than inferred from connection strings or shared networks. A missed auto-detected dependency is a silent correctness bug (an inconsistent joint backup); a required explicit declaration only costs one line in the compose file. Heuristic inference isn't trustworthy enough to build the consistency guarantee on.
+  It is a label rather than a top-level `x-dasbar` block on purpose: labels are baked into the container and read through the Docker API, like every other input to discovery, so dasbar never has to open a compose file. A compose file's path is only meaningful from the point of view of whatever deployed it (a stack manager's container, another host), so reading files would tie dasbar to each manager's layout. The trade-off is that a changed label takes effect only when the stack's containers are recreated, which also means it always matches what is actually running.
+  A dependency that names a stack with no containers on the host is a hard error, not a warning: a group silently missing a member is an inconsistent backup.
 - Membership is transitive: A shares a dataset with B, B declares a dependency on C ⇒ the group is `{A, B, C}`. Compute the closure once at discovery time into one `BackupGroup`.
 - **Backing up a group**: pause every container in every member stack → one atomic `zfs snapshot` across every dataset touched by the group → unpause everything immediately → run `restic backup` per stack from its own subpath of the shared snapshot → once every member's restic backup has finished (success or terminal failure), destroy the shared ZFS snapshot. Each stack still gets its own manifest and restic snapshot ID, but every manifest from the same run carries a shared `group_id` and ZFS snapshot tag, so it's traceable later which backups were captured at the exact same instant.
 - **Safety valve on group size**: because the tool will pause every container it finds sharing a dataset, a host where everything happens to sit on one big default dataset (e.g., stock `/var/lib/docker`) could compute a group that's effectively "the whole machine." Warn loudly and require explicit confirmation (e.g. `--confirm-group-size`) before backing up a group above a small default size, rather than silently pausing every container on the host.
 - **CLI surface**: `dasbar backup <stack>` computes the stack's group and backs up the whole group in one invocation. Document this for whoever sets up the schedule: cron one representative member per group, not every member independently, or you'll get redundant (harmless but wasteful) group backups.
 - **Retention**: the shared ZFS snapshot can't be pruned until every group member's restic backup step has completed — not just the member that triggered the run. Each stack's own restic-level retention (`forget --prune`) still runs independently per stack.
-- **Restore**: extend the existing per-service topological sort (Phase 9) with a stack-level pass first — sort member stacks by declared `x-dasbar depends_on`, then bring up each stack's own services in dependency order as already planned.
+- **Restore**: extend the existing per-service topological sort (Phase 9) with a stack-level pass first — sort member stacks by declared `dasbar.depends_on`, then bring up each stack's own services in dependency order as already planned.
 
 ## Local state & configuration
 
 dasbar's own bookkeeping — configs, backup history, container/discovery info — gets very different treatment depending on the category. Guiding rule: persist only what can't be safely recomputed, and never duplicate what restic/ZFS/Docker already authoritatively track. A local index that can drift from reality is worse than no index.
 
-- **Static config** — repo location, retention policy, the group-size confirmation threshold, and the list of stacks enabled for backup: small, user-edited, lives in one file (`/etc/dasbar/config.toml`), validated with the same Pydantic approach as every other schema in this tool. Secrets (the restic repo password) are never embedded inline — reference a file path or command, the same pattern restic itself uses (`RESTIC_PASSWORD_FILE`/`RESTIC_PASSWORD_COMMAND`), and keep the config file at `0600`. The repo location is any restic repository string, so a plain directory path gives a local repo (useful for testing) with no extra mechanism.
-- **Stacks are opt-in.** Only a stack with a `[stacks.<name>]` table can be backed up; per-stack settings (retention override, `compose_path`) live in that same table. Because a group must be backed up jointly, every member of a computed group has to be enabled; if one isn't, the run refuses and names it rather than pausing a stack the user never opted in or leaving it out of the snapshot.
-  ```toml
-  [repo]
-  location = "sftp:backup-host:/repos/dasbar"   # or a local path: "/srv/backups/dasbar"
-  password_file = "/etc/dasbar/restic-password"
-
-  [retention]
-  default = { keep_daily = 7, keep_weekly = 4, keep_monthly = 6 }
-
-  [groups]
-  confirm_size_threshold = 5
-
-  [stacks.webapp]
-  [stacks.postgres-stack]
-  retention = { keep_daily = 14 }
+- **Global settings** — repo location and password source, default retention, the group-size confirmation threshold, and a few others: small, validated with the same Pydantic approach as every other schema in this tool, and set through **environment variables** (restic's own `RESTIC_REPOSITORY` / `RESTIC_PASSWORD_FILE` / `RESTIC_PASSWORD_COMMAND` for the repo, `DASBAR_*` for the rest), which suits a container and works in any stack manager's env editor. An **optional** `/etc/dasbar/config.toml` can hold the same settings; environment variables override it, and dasbar runs with no file at all. Secrets are never inline — the password is a file path or a command, the same pattern restic uses, and `RESTIC_PASSWORD` (inline) is deliberately not supported. The repo location is any restic repository string, so a plain directory path gives a local repo (useful for testing) with no extra mechanism.
+- **Per-stack settings** — opt-in, retention overrides, and dependencies — are **labels on the stack's own containers**, not entries in a central file:
+  ```yaml
+  services:
+    db:
+      labels:
+        dasbar.enable: "true"                # opt this stack in to backups
+        dasbar.depends_on: "postgres-shared" # see Coordinated backup groups
+        dasbar.retention.keep_daily: "14"    # overrides the default; also keep_weekly / keep_monthly
   ```
+  They are read through the Docker API like everything else in discovery, so they work identically under any stack manager, live next to the thing they configure (so they can't drift from it), and sidestep project-name mismatches between a manager and a central list. Values merge across a stack's containers, so a label can go on any one service. Stacks are **opt-in**: without `dasbar.enable: "true"` a stack is never touched, and because a group must be backed up jointly, every member of a computed group has to be enabled; if one isn't, the run refuses and names it rather than pausing a stack the user never opted in or leaving it out of the snapshot. Any other `dasbar.*` label is rejected, so a typo (`dasbar.depend_on`) can't silently drop a dependency, and an unparsable or conflicting value is an error. Labels are set when a container is created, so a change takes effect on redeploy, which also means they always describe what is actually running. `dasbar stacks` lists every stack on the host and whether it is enabled, since there is no single file that says so.
 - **Backup history** — not a separate local database. restic's own repo, queried via `restic snapshots --tag <stack> --json`, is the source of truth for "what backups exist"; the manifest sidecar (Phase 7) makes any individual backup self-describing without needing dasbar's index at all. A local index would inevitably drift from reality the first time someone runs `restic forget` by hand, restores the repo from elsewhere, or the tool crashes mid-write — so don't build one. If `list`'s performance against a remote repo ever actually becomes a problem, add a rebuildable cache then (`dasbar reindex` regenerates it straight from restic) — not speculatively now.
-- **Discovery/runtime state** (`StackDescriptor`, volume→dataset resolution, computed `BackupGroup`, live container state) — never persisted, always recomputed at the start of every command. Caching this is actively dangerous: a stale cached group would silently under-pause a newly-shared dataset or a newly-declared `x-dasbar depends_on`, reintroducing exactly the consistency bug the grouping mechanism exists to prevent.
+- **Discovery/runtime state** (`StackDescriptor`, volume→dataset resolution, computed `BackupGroup`, live container state) — never persisted, always recomputed at the start of every command. Caching this is actively dangerous: a stale cached group would silently under-pause a newly-shared dataset or a newly-declared `dasbar.depends_on`, reintroducing exactly the consistency bug the grouping mechanism exists to prevent.
 - **In-flight operation journal** — the one thing that genuinely needs durable local state, because `paused_stack()`'s try/finally (Phase 4) only protects against an ordinary exception, not the process getting killed outright (OOM, power loss, `kill -9`). Before pausing, write a small journal entry (`/var/lib/dasbar/state/<run-id>.json`: which containers got paused, the ZFS snapshot tag in progress, a timestamp); update it as each phase completes; delete it on clean exit. Every command checks for a leftover journal at startup and refuses to start new operations on the affected stack until `dasbar recover` (a new subcommand) unpauses it and cleans up the orphaned snapshot — the alternative is a stack silently left paused indefinitely because the process that would've unpaused it no longer exists.
 
 ## Tech stack
@@ -116,11 +114,11 @@ toolname/
   pyproject.toml
   Dockerfile
   src/toolname/
-    cli.py              # Typer app: backup, restore, list, verify, inspect, recover,
+    cli.py              # Typer app: backup, restore, list, verify, inspect, stacks, recover,
                           # config validate — see cli-and-config.md for the full reference
-    config.py            # Loads/validates /etc/dasbar/config.toml (Pydantic): repo location,
-                          # retention defaults, group-size threshold, opted-in stacks
-                          # (each with optional retention override / compose_path)
+    config.py            # Global settings (Pydantic): environment variables over an optional
+                          # /etc/dasbar/config.toml — repo location, default retention,
+                          # group-size threshold
     state.py             # In-flight operation journal: write before pause, update per phase,
                           # delete on clean exit; startup check for orphaned journals
     models.py           # Pydantic models: StackDescriptor, SnapshotHandle, Manifest, BackupGroup
@@ -129,7 +127,7 @@ toolname/
                           # bind-mount driver_opts) and validates exact-mountpoint against ZFS,
                           # fails loudly if a path is merely inside a dataset rather than its root
     groups.py            # Computes BackupGroup closures: host-wide dataset-sharing detection
-                          # + declared x-dasbar depends_on, merged transitively
+                          # + declared dasbar.depends_on labels, merged transitively
     docker_ctl.py         # Thin docker-py wrapper: paused_stack() context manager (guarantees
                           # unpause on any exception) that accepts one or many stacks, up/down,
                           # dependency-order resolver (service-level and, via groups.py, stack-level)
@@ -165,13 +163,13 @@ toolname/
 Build bottom-up: shared contracts and models first, then leaf modules you can unit-test in isolation, then orchestration last. Don't start on `cli.py` until the pieces it wires together already work standalone — that ordering will save you from debugging the whole pipeline every time you change one piece.
 
 **Phase 0 — Environment setup**
-- Stand up 2-3 representative Compose stacks (stateless web app, Postgres-backed app, Redis-backed app) with volumes bound to dedicated ZFS datasets (via `driver_opts` bind or a direct compose bind mount) — include at least one stack with multiple volumes on separate datasets, one deliberately misconfigured case (a volume living inside a shared, non-exclusive dataset) to exercise the mountpoint check in Phase 3, and two stacks that intentionally share a dataset plus one pair with a declared `x-dasbar depends_on` to exercise grouping in Phase 5
+- Stand up 2-3 representative Compose stacks (stateless web app, Postgres-backed app, Redis-backed app) with volumes bound to dedicated ZFS datasets (via `driver_opts` bind or a direct compose bind mount) — include at least one stack with multiple volumes on separate datasets, one deliberately misconfigured case (a volume living inside a shared, non-exclusive dataset) to exercise the mountpoint check in Phase 3, and two stacks that intentionally share a dataset plus one pair with a declared `dasbar.depends_on` to exercise grouping in Phase 5
 - Scaffold the repo structure above; get a trivial Typer `--version` command working in a container
 - Settle the host-access question from **Packaging & host access** now, while it's cheap to change
 
 **Phase 1 — Core data models & config**
-- `models.py`: `StackDescriptor` (stack name, compose path, resolved volume→dataset map, env/secrets paths, declared `x-dasbar depends_on`), `SnapshotHandle` (opaque backend-specific reference, one per dataset, grouped by a shared tag), `Manifest` (stack name, timestamp, restic snapshot ID, ZFS snapshot refs, image digests, compose file hash, optional `group_id`), `BackupGroup` (member stack names, shared snapshot tag)
-- `config.py`: Pydantic schema for `/etc/dasbar/config.toml` (repo location, retention defaults, group-size threshold, opted-in stacks with per-stack overrides) per **Local state & configuration** — secrets referenced by path, never inline; a stack must be enabled to be backed up, and every member of its group must be too
+- `models.py`: `StackDescriptor` (stack name, resolved volume→dataset map, env/secrets paths, declared `dasbar.depends_on`), `SnapshotHandle` (opaque backend-specific reference, one per dataset, grouped by a shared tag), `Manifest` (stack name, timestamp, restic snapshot ID, ZFS snapshot refs, image digests, compose file hash, optional `group_id`), `BackupGroup` (member stack names, shared snapshot tag)
+- `config.py`: Pydantic schema for the global settings (repo location, default retention, group-size threshold), loaded from environment variables over an optional `/etc/dasbar/config.toml` per **Local state & configuration** — secrets referenced by path, never inline. Per-stack settings are `dasbar.*` labels parsed in `discovery.py`; a stack must be enabled to be backed up, and every member of its group must be too
 - These are the contracts everything else is built against — get them right before writing logic that depends on them
 
 **Phase 2 — SnapshotBackend interface + ZFS implementation**
@@ -180,7 +178,7 @@ Build bottom-up: shared contracts and models first, then leaf modules you can un
 - Test the atomic multi-dataset case explicitly (a fake stack with 2+ volumes) — this is the part most likely to be silently wrong if skipped
 
 **Phase 3 — Discovery module**
-- Parse a Compose file (PyYAML) into a `StackDescriptor`: services, volumes resolved to real host paths (`docker volume inspect` for named volumes, driver_opts/bind source for bind mounts) and validated for exact-mountpoint against ZFS, `.env` location, Docker secrets referenced, declared `x-dasbar depends_on`
+- Build a `StackDescriptor` from the Docker API (Compose labels on each container): services, volumes resolved to real host paths (`docker volume inspect` for named volumes, driver_opts/bind source for bind mounts) and validated for exact-mountpoint against ZFS, `.env` location, Docker secrets referenced, declared `dasbar.depends_on`
 - Test against your 2-3 representative stacks, including one with multiple volumes on separate datasets, and confirm the deliberately-misconfigured (subdirectory-of-a-shared-dataset) case fails discovery with a clear, actionable error rather than proceeding at the wrong granularity
 
 **Phase 4 — Docker control & the operation journal**
@@ -190,7 +188,7 @@ Build bottom-up: shared contracts and models first, then leaf modules you can un
 - Test the in-process guarantee directly: force an exception inside the context manager body and assert every stack passed in is unpaused afterward. Separately, test the journal path: simulate a killed process (write a journal entry, don't clean it up) and confirm the startup check detects it and blocks new operations on that stack.
 
 **Phase 5 — Coordinated backup groups**
-- `groups.py`: scan every container/volume on the host (not just the target stack) to detect dataset-sharing, merge with declared `x-dasbar depends_on` edges from Phase 3, and compute the transitive closure into a `BackupGroup`
+- `groups.py`: scan every container/volume on the host (not just the target stack) to detect dataset-sharing, merge with declared `dasbar.depends_on` edges from Phase 3, and compute the transitive closure into a `BackupGroup`
 - Implement the group-size safety valve (warn + require explicit confirmation above a small default threshold)
 - Test with the two intentionally-grouped stack pairs from Phase 0: one via shared dataset, one via declared dependency, and confirm both resolve to the same group when they're supposed to (e.g., dataset-shared with declared-dependent transitively pulled into one group)
 
@@ -209,7 +207,7 @@ Build bottom-up: shared contracts and models first, then leaf modules you can un
 - This is your first real milestone demo: run it against a live stack, confirm a restorable snapshot exists, run it against a grouped pair and confirm both manifests share a `group_id`, confirm old snapshots actually get pruned on the next run, and confirm `dasbar recover` cleans up after a simulated killed process
 
 **Phase 9 — Restore pipeline**
-- `restore.py`: manifest lookup → `restic restore` into a fresh ZFS dataset → reconstruct compose file/`.env`/secrets from the manifest → resolve images (archived tar or digest pull per Phase 6's choice) → stack-level topological sort by declared `x-dasbar depends_on` (for a group restore) → per-stack `docker compose up` in service-level dependency order
+- `restore.py`: manifest lookup → `restic restore` into a fresh ZFS dataset → reconstruct compose file/`.env`/secrets from the manifest → resolve images (archived tar or digest pull per Phase 6's choice) → stack-level topological sort by declared `dasbar.depends_on` (for a group restore) → per-stack `docker compose up` in service-level dependency order
 - Note the limitation up front rather than discovering it mid-debug: plain `depends_on` orders container *start*, not readiness. If your representative stacks don't declare `condition: service_healthy` healthchecks, a DB-dependent app may start before the DB is ready to accept connections. Either require/add healthchecks on your test stacks, or have restore poll for basic readiness (e.g., port open) before considering bring-up complete.
 - Test against deliberately broken stacks (corrupt a volume, remove a stack) and against a full group restore, to validate real recovery, not just "the command exits 0"
 

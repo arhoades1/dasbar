@@ -1,7 +1,5 @@
-# Test overlay: points dasbar at the test config and a local backup repo, and
-# lets it read the test stacks' compose files (to find x-dasbar depends_on).
-# Docker records each stack's compose path as a host path, so that directory
-# is mounted at the identical path inside the container. Run from the repo root:
+# Test overlay: points dasbar at a local backup repo, using restic's own
+# environment variables (no config file needed). Run from the repo root:
 #
 #   testing/stacks.sh up
 #   docker compose -f docker-compose.yml -f docker-compose.test.yml \
@@ -9,8 +7,8 @@
 
 services:
   dasbar:
+    environment:
+      RESTIC_REPOSITORY: /repo
+      RESTIC_PASSWORD_COMMAND: echo dasbar-test-only-password
     volumes:
-      # Replaces the base file's /etc/dasbar mount (same target wins).
-      - ${PWD}/testing/config:/etc/dasbar:ro
       - ${PWD}/testing/repo:/repo
-      - ${PWD}/testing/stacks:${PWD}/testing/stacks:ro
