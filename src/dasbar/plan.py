@@ -164,9 +164,7 @@ def render_plan(plan: BackupPlan) -> str:
                 lines.append(f"  services of {member}:")
                 lines += [f"    {line}" for line in render_tree(inner.forest, root=member)]
         lines += ["", "Pause order (dependents first; entries on one line run in parallel):"]
-        lines += _order_lines(o.pause_steps())
-        lines += ["Unpause order (dependencies first; also the restore start order):"]
-        lines += _order_lines(o.unpause_steps())
+        lines += _pause_lines(o.pause_steps(), plan.stacks)
 
     lines += ["", "Volumes:"]
     if not plan.volumes:
@@ -209,9 +207,25 @@ def render_plan(plan: BackupPlan) -> str:
     return "\n".join(lines)
 
 
-def _order_lines(steps: list[list[tuple[str, list[list[str]]]]]) -> list[str]:
-    return [
-        f"  {i}. "
-        + " | ".join(f"{stack} [{sequence(service_layers)}]" for stack, service_layers in step)
-        for i, step in enumerate(steps, 1)
-    ]
+def _pause_lines(
+    steps: list[list[tuple[str, list[list[str]]]]], stacks: dict[str, StackDescriptor]
+) -> list[str]:
+    """Numbered pause steps naming the running containers; stopped ones are never paused."""
+    lines: list[str] = []
+    for step in steps:
+        entries = []
+        for stack, service_layers in step:
+            container_layers = [
+                sorted(
+                    c.name
+                    for c in stacks[stack].containers
+                    if c.running and c.service in layer
+                )
+                for layer in service_layers
+            ]
+            container_layers = [layer for layer in container_layers if layer]
+            if container_layers:
+                entries.append(f"{stack} [{sequence(container_layers)}]")
+        if entries:
+            lines.append(f"  {len(lines) + 1}. " + " | ".join(entries))
+    return lines

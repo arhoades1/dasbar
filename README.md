@@ -67,7 +67,7 @@ dasbar backup <stack> --dry-run [--confirm-group-size]
 Loads the settings, discovers the stack and its `dasbar.*` labels from Docker, works out its backup group, and prints:
 
 - **Group:** the member stacks, and why each is linked (shared host path/dataset, or a declared `dasbar.depends_on` label)
-- **Dependency tree and order:** the stacks (and, inside a stack, the services) as a tree, then the order a real run would pause them (dependents first, in layers; entries on one line run in parallel) and unpause them (dependencies first)
+- **Dependency tree and order:** the stacks (and, inside a stack, the services) as a tree, then the order a real run would pause the running containers (dependents first, in layers; entries on one line run in parallel)
 - **Volumes:** each volume's host path and, when ZFS is available, its dataset
 - **Steps:** what a real run would do, in order (omitted when something blocks it, so a refused plan never shows a snapshot call)
 - **Warnings and blockers:** anything that would make a real run refuse to proceed

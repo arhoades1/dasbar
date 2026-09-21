@@ -312,9 +312,26 @@ def test_ordering_appears_in_the_rendered_plan():
     assert not plan.blockers
     assert "Dependency tree:" in text
     assert "services of app:" in text
-    assert "1. app [web, then db]" in text
-    assert "2. cache [redis]" in text
-    assert "1. cache [redis]" in text and "2. app [db, then web]" in text
+    assert "1. app [app-web-1, then app-db-1]" in text
+    assert "2. cache [cache-redis-1]" in text
+    assert "Unpause order" not in text
+
+
+def test_pause_order_lists_running_containers_only_with_replicas_together():
+    client = FakeClient(
+        [
+            container("a-web-2", "a", "web", [], labels={COMPOSE_DEPENDS_ON_LABEL: "db"}),
+            container("a-web-1", "a", "web", [], labels={COMPOSE_DEPENDS_ON_LABEL: "db"}),
+            container("a-web-3", "a", "web", [], status="exited"),
+            container("a-db-1", "a", "db", []),
+            container("b-x-1", "b", "x", [], status="exited", depends_on="a"),
+        ]
+    )
+    plan = build_plan("a", discover_all(client), NoZFS(), cfg())
+    text = render_plan(plan)
+    assert "1. a [a-web-1 + a-web-2, then a-db-1]" in text
+    assert "a-web-3" not in text.split("Pause order")[1]
+    assert "2. b" not in text and "b [" not in text.split("Pause order")[1]
 
 
 def test_dependency_loop_is_a_blocker_not_a_crash():
