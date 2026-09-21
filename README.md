@@ -180,9 +180,20 @@ The stacks refuse to deploy without it, on purpose, rather than falling back to 
 
 Find `DASBAR_TEST_COMPOSE_DIR` from the `com.docker.compose.project.config_files` label on a running test container (Arcane's container view, or `docker inspect`), and use the directory that holds the per-project folders.
 
-The runner is a one-shot: deploying it runs `backup $DASBAR_STACK --dry-run` and exits, and the plan is in the container's logs. To try another stack, change `DASBAR_STACK` and redeploy. It builds the image from the repo checkout; if Arcane can't build, run `docker build -t dasbar:latest .` on the host once. Its inline config needs Compose 2.23.1 or newer.
+The runner is a one-shot: deploying it runs `backup $DASBAR_STACK --dry-run` and exits, and the plan is in the container's logs. To try another stack, change `DASBAR_STACK` and redeploy. It pulls the image from the Gitea registry (`git.bippythefrog.com/arhoades/dasbar:latest`), so that image must be published first (see below); if the package is private, add registry credentials for `git.bippythefrog.com` in Arcane's registry settings. Its inline config needs Compose 2.23.1 or newer.
 
 If the dry run says `No Compose stack named ... Discovered stacks: ...`, Arcane named a project differently from what's expected: rename it to match the list. If it warns that a compose file "is not readable", `DASBAR_TEST_COMPOSE_DIR` is wrong.
+
+## Publishing the image
+
+Arcane pulls the image rather than building it, so it has to be in the registry. Log in once (`docker login git.bippythefrog.com`, using a Gitea token with `write:package`), then after any code change:
+
+```
+docker build -t git.bippythefrog.com/arhoades/dasbar:latest .
+docker push git.bippythefrog.com/arhoades/dasbar:latest
+```
+
+Redeploy the runner project afterwards; Arcane may need to be told to pull the new `latest`.
 
 ## Configuration
 

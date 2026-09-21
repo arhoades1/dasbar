@@ -4,15 +4,13 @@
 # read the result in the project's container logs. Config is inlined below
 # (keep it in step with testing/config/config.toml) and needs Compose 2.23.1+.
 #
-# The image is built from this repo (context ../..). If your tooling can't
-# build, run `docker build -t dasbar:latest .` once on the host instead.
+# The image comes from the Gitea registry. After changing dasbar's code, rebuild
+# and push it (see "Publishing the image" in the README) before redeploying.
 name: dasbar-test-runner
 
 services:
   dasbar:
-    build:
-      context: ../..
-    image: dasbar:latest
+    image: git.bippythefrog.com/arhoades/dasbar:latest
     pid: host
     devices:
       - /dev/zfs
