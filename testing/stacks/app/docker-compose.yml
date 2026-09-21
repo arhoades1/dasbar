@@ -6,6 +6,9 @@ name: dasbar-test-app
 services:
   web:
     image: nginx:alpine
+    depends_on:
+      db:
+        condition: service_healthy
     volumes:
       - ${DASBAR_TEST_DATA:?set DASBAR_TEST_DATA, see .env.example}/app/html:/usr/share/nginx/html
   db:
@@ -16,6 +19,11 @@ services:
       dasbar.retention.keep_daily: "14"
     environment:
       POSTGRES_PASSWORD: test
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     volumes:
       - ${DASBAR_TEST_DATA:?set DASBAR_TEST_DATA, see .env.example}/app/pgdata:/var/lib/postgresql/data
       - ${DASBAR_TEST_DATA:?set DASBAR_TEST_DATA, see .env.example}/app/pgwal:/var/lib/postgresql/wal

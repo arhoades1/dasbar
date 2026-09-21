@@ -13,10 +13,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from dasbar.models import ContainerInfo, StackDescriptor, VolumeMount
+from dasbar.models import ContainerInfo, ServiceDependency, StackDescriptor, VolumeMount
 
 PROJECT_LABEL = "com.docker.compose.project"
 SERVICE_LABEL = "com.docker.compose.service"
+COMPOSE_DEPENDS_ON_LABEL = "com.docker.compose.depends_on"
 
 LABEL_PREFIX = "dasbar."
 ENABLE_LABEL = "dasbar.enable"
@@ -43,11 +44,23 @@ def _describe(name: str, containers: list[Any]) -> StackDescriptor:
     depends_on: list[str] = []
     enable_votes: list[bool] = []
     retention: dict[str, int] = {}
+    service_deps: dict[str, list[ServiceDependency]] = {}
     problems: list[str] = []
 
     for c in sorted(containers, key=lambda c: c.name):
         service = c.labels.get(SERVICE_LABEL, c.name)
         infos.append(ContainerInfo(name=c.name, service=service, running=c.status == "running"))
+
+        raw_deps = c.labels.get(COMPOSE_DEPENDS_ON_LABEL, "")
+        if raw_deps.strip():
+            parsed = _parse_service_dependencies(raw_deps)
+            if parsed is None:
+                problems.append(
+                    f"{name}: cannot read {COMPOSE_DEPENDS_ON_LABEL} on {c.name}: {raw_deps!r}"
+                )
+            else:
+                known = service_deps.setdefault(service, [])
+                known += [d for d in parsed if d.service not in {k.service for k in known}]
 
         for key, value in c.labels.items():
             if not key.startswith(LABEL_PREFIX):
@@ -112,7 +125,19 @@ def _describe(name: str, containers: list[Any]) -> StackDescriptor:
         containers=infos,
         volumes=volumes,
         declared_depends_on=depends_on,
+        service_depends_on=service_deps,
         enabled=bool(enable_votes) and all(enable_votes),
         retention_overrides=retention,
         label_problems=sorted(set(problems)),
     )
+
+
+def _parse_service_dependencies(value: str) -> list[ServiceDependency] | None:
+    """Compose's label: 'db:service_healthy:false,cache:service_started:false'."""
+    result: list[ServiceDependency] = []
+    for item in value.split(","):
+        parts = item.strip().split(":")
+        if not parts[0] or len(parts) > 3:
+            return None
+        result.append(ServiceDependency(service=parts[0], condition=parts[1] if len(parts) > 1 else "service_started"))
+    return result

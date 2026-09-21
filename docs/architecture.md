@@ -53,7 +53,22 @@ Two independent things can force stacks to be backed up together instead of sepa
 - **Safety valve on group size**: because the tool will pause every container it finds sharing a dataset, a host where everything happens to sit on one big default dataset (e.g., stock `/var/lib/docker`) could compute a group that's effectively "the whole machine." Warn loudly and require explicit confirmation (e.g. `--confirm-group-size`) before backing up a group above a small default size, rather than silently pausing every container on the host.
 - **CLI surface**: `dasbar backup <stack>` computes the stack's group and backs up the whole group in one invocation. Document this for whoever sets up the schedule: cron one representative member per group, not every member independently, or you'll get redundant (harmless but wasteful) group backups.
 - **Retention**: the shared ZFS snapshot can't be pruned until every group member's restic backup step has completed — not just the member that triggered the run. Each stack's own restic-level retention (`forget --prune`) still runs independently per stack.
-- **Restore**: extend the existing per-service topological sort (Phase 9) with a stack-level pass first — sort member stacks by declared `dasbar.depends_on`, then bring up each stack's own services in dependency order as already planned.
+- **Restore**: bring stacks up in the stack-level layer order first, then each stack's own services in service-level layer order; see **Dependency ordering** below.
+
+## Dependency ordering
+
+Pausing, unpausing and restoring have to happen in dependency order, and dasbar needs to know what can run in parallel. That is computed in two passes with the same algorithm (`graph.py`, pure functions with no Docker access): first over the **stacks** of the backup group, then over the **services** inside each stack.
+
+- **Edges.** Stack to stack: `dasbar.depends_on` labels. Service to service inside a stack: Compose's own `com.docker.compose.depends_on` label on each container (`db:service_healthy:false,cache:service_started:false`, i.e. `service:condition:restart`), read through the Docker API like everything else, so no compose file is needed. Shared-dataset links put stacks in the same group but impose **no order**, so such stacks are simply independent roots.
+- **Tree.** A virtual `dasbar` root has one child per group member (the closure `groups.py` computes), so no stack can be left out. Each node's children are the things it depends on, recursively, with duplicates kept: three stacks depending on stack A give four instances of A (A itself, plus one under each dependent). The service pass does the same inside each stack, with every service a root.
+- **Loops fail loudly, while the tree is built.** Adding a dependency that is the node itself or any of its ancestors raises an error naming the cycle (`a -> b -> c -> a`); the dry run reports it as a blocker and a real run refuses. The same dependency appearing in different branches is normal, not a loop. Compose rejects service cycles itself, so in practice this guards the stack level.
+- **Layers.** Leaf stripping: a node's height is 0 for a leaf, otherwise 1 + its tallest child. Every instance of a node has an identical subtree, so every instance has the same height, and merging the duplicates is unambiguous. Names grouped by height, lowest first, are the layers: dependencies before dependents. Everything inside one layer is independent and runs in parallel. (The flattened result is layers, not a tree: a stack with several dependents cannot be a de-duplicated tree.)
+- **Orders derived from the layers.**
+  - **Start and restore:** ascending, dependencies first; between layers, wait for the readiness the label's condition names (`service_healthy` or `service_started`).
+  - **Pause:** the reverse, dependents first, then their dependencies, so nothing running is left talking to a frozen dependency.
+  - **Unpause:** ascending, like start.
+  - The passes nest: for each stack layer, every stack in it runs its own service layers, in parallel with the others in that layer. The ordering costs a slightly wider pause window than freezing everything at once, which the pause-duration timing (Phase 4) will show.
+- **What it does not cover yet.** Implicit start-up dependencies that Compose adds without a `depends_on` entry (`network_mode: service:x`, `volumes_from`); replicas of one service are one node, paused together; services with no container (disabled by a profile) are ignored; stopped containers keep their place in the ordering but are not paused.
 
 ## Local state & configuration
 
@@ -130,7 +145,9 @@ toolname/
                           # + declared dasbar.depends_on labels, merged transitively
     docker_ctl.py         # Thin docker-py wrapper: paused_stack() context manager (guarantees
                           # unpause on any exception) that accepts one or many stacks, up/down,
-                          # dependency-order resolver (service-level and, via groups.py, stack-level)
+                          # ordered pause/unpause using graph.py's layers
+    graph.py             # Pure ordering: dependency forest -> layers, at stack and service level;
+                          # loop detection; tree rendering (see Dependency ordering)
     snapshot/
       __init__.py        # SnapshotBackend ABC + backend registry/selection
       zfs_backend.py      # ZFSBackend: atomic multi-dataset snapshot, resolve_path(), cleanup()
@@ -183,7 +200,7 @@ Build bottom-up: shared contracts and models first, then leaf modules you can un
 
 **Phase 4 — Docker control & the operation journal**
 - `state.py`: journal read/write helpers — write an entry before pausing (paused containers, snapshot tag in progress, timestamp), update per phase, delete on clean exit; a startup check that finds orphaned journals
-- `docker_ctl.py`: a `paused_stack(stacks)` context manager (accepts one stack or a list) that writes the journal entry, pauses every container across all of them via docker-py, and guarantees unpause in a `finally`, even if the caller's body raises; plus a dependency-order resolver (topological sort over `depends_on`) you'll reuse for restore bring-up
+- `docker_ctl.py`: a `paused_stack(stacks)` context manager (accepts one stack or a list) that writes the journal entry, pauses every container across all of them via docker-py, and guarantees unpause in a `finally`, even if the caller's body raises; pausing in the reverse-layer order and unpausing in layer order from `graph.py` (see **Dependency ordering**), which restore bring-up reuses
 - This is also where you start instrumenting pause-duration timing — wire the metric collection in now, not retroactively later
 - Test the in-process guarantee directly: force an exception inside the context manager body and assert every stack passed in is unpaused afterward. Separately, test the journal path: simulate a killed process (write a journal entry, don't clean it up) and confirm the startup check detects it and blocks new operations on that stack.
 
@@ -207,7 +224,7 @@ Build bottom-up: shared contracts and models first, then leaf modules you can un
 - This is your first real milestone demo: run it against a live stack, confirm a restorable snapshot exists, run it against a grouped pair and confirm both manifests share a `group_id`, confirm old snapshots actually get pruned on the next run, and confirm `dasbar recover` cleans up after a simulated killed process
 
 **Phase 9 — Restore pipeline**
-- `restore.py`: manifest lookup → `restic restore` into a fresh ZFS dataset → reconstruct compose file/`.env`/secrets from the manifest → resolve images (archived tar or digest pull per Phase 6's choice) → stack-level topological sort by declared `dasbar.depends_on` (for a group restore) → per-stack `docker compose up` in service-level dependency order
+- `restore.py`: manifest lookup → `restic restore` into a fresh ZFS dataset → reconstruct compose file/`.env`/secrets from the manifest → resolve images (archived tar or digest pull per Phase 6's choice) → stack layers from declared `dasbar.depends_on` (for a group restore) → per-stack `docker compose up` by service layers, waiting on each dependency's condition between layers (see **Dependency ordering**)
 - Note the limitation up front rather than discovering it mid-debug: plain `depends_on` orders container *start*, not readiness. If your representative stacks don't declare `condition: service_healthy` healthchecks, a DB-dependent app may start before the DB is ready to accept connections. Either require/add healthchecks on your test stacks, or have restore poll for basic readiness (e.g., port open) before considering bring-up complete.
 - Test against deliberately broken stacks (corrupt a volume, remove a stack) and against a full group restore, to validate real recovery, not just "the command exits 0"
 
@@ -230,7 +247,7 @@ Build bottom-up: shared contracts and models first, then leaf modules you can un
 ## Open design decisions to revisit as you build
 
 - Whether `CopyBackend` is worth building at all, given your test environment is ZFS-only — a reasonable call to make around Phase 9 based on remaining time budget
-- Exact readiness-polling mechanism for restore bring-up (Phase 9), if your representative stacks turn out not to use `service_healthy` healthchecks
+- Exact readiness-polling mechanism for restore bring-up (Phase 9): the `service_healthy`/`service_started` condition on each dependency is available from the Compose label, so this only needs a fallback for services that declare `service_healthy` without a healthcheck
 - Whether the packaged container needs `--privileged` or the narrower `--pid=host` + `/dev/zfs` bind-mount is sufficient — resolve once Phase 0 gives you a real environment to test against
 - The exact group-size threshold that triggers the `--confirm-group-size` safety valve (Phase 5) — pick a starting number (e.g., 2 stacks / 5 containers) and adjust once you see how your real homelab layout groups things
 - Whether a group should ever support "ordering-only" restore without joint-timing backup (e.g., an app with retry logic that tolerates its DB being from a slightly different instant) — default here is always joint pause+snapshot for correctness; a looser opt-out mode is a reasonable Phase 12 stretch item, not a default

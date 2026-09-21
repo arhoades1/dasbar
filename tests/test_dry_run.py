@@ -4,6 +4,7 @@ import pytest
 
 from dasbar.config import Config
 from dasbar.discovery import (
+    COMPOSE_DEPENDS_ON_LABEL,
     DEPENDS_ON_LABEL,
     ENABLE_LABEL,
     PROJECT_LABEL,
@@ -243,3 +244,59 @@ def test_stopped_stacks_are_still_dependencies():
     assert plan.group.members == ["a", "b"]
     assert plan.running_containers == ["a-x-1"]
     assert not plan.blockers
+
+
+def test_compose_depends_on_label_is_parsed_per_service():
+    client = FakeClient(
+        [
+            container(
+                "a-web-1", "a", "web", [],
+                labels={COMPOSE_DEPENDS_ON_LABEL: "db:service_healthy:false,cache:service_started:true"},
+            ),
+            container("a-db-1", "a", "db", []),
+        ]
+    )
+    deps = discover_all(client)["a"].service_depends_on
+    assert [(d.service, d.condition) for d in deps["web"]] == [
+        ("db", "service_healthy"),
+        ("cache", "service_started"),
+    ]
+    assert "db" not in deps
+
+
+def test_unreadable_compose_depends_on_label_is_a_blocker():
+    labels = {COMPOSE_DEPENDS_ON_LABEL: ":::"}
+    stacks = discover_all(FakeClient([container("a-web-1", "a", "web", [], labels=labels)]))
+    assert any("cannot read" in b for b in build_plan("a", stacks, NoZFS(), cfg()).blockers)
+
+
+def test_ordering_appears_in_the_rendered_plan():
+    client = FakeClient(
+        [
+            container("app-web-1", "app", "web", ["/d/html"], depends_on="cache",
+                      labels={COMPOSE_DEPENDS_ON_LABEL: "db:service_healthy:false"}),
+            container("app-db-1", "app", "db", ["/d/db"]),
+            container("cache-redis-1", "cache", "redis", ["/d/redis"]),
+        ]
+    )
+    plan = build_plan("app", discover_all(client), NoZFS(), cfg())
+    text = render_plan(plan)
+    assert not plan.blockers
+    assert "Dependency tree:" in text
+    assert "services of app:" in text
+    assert "1. app [web, then db]" in text
+    assert "2. cache [redis]" in text
+    assert "1. cache [redis]" in text and "2. app [db, then web]" in text
+
+
+def test_dependency_loop_is_a_blocker_not_a_crash():
+    client = FakeClient(
+        [
+            container("a-x-1", "a", "x", [], depends_on="b"),
+            container("b-x-1", "b", "x", [], depends_on="a"),
+        ]
+    )
+    plan = build_plan("a", discover_all(client), NoZFS(), cfg())
+    assert plan.ordering is None
+    assert any("dependency loop between stacks: a -> b -> a" in b for b in plan.blockers)
+    assert "Pause order" not in render_plan(plan)

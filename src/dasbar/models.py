@@ -18,11 +18,17 @@ class VolumeMount(BaseModel):
     name: str | None = None
 
 
+class ServiceDependency(BaseModel):
+    service: str
+    condition: str = "service_started"
+
+
 class StackDescriptor(BaseModel):
     name: str
     containers: list[ContainerInfo] = Field(default_factory=list)
     volumes: list[VolumeMount] = Field(default_factory=list)
     declared_depends_on: list[str] = Field(default_factory=list)
+    service_depends_on: dict[str, list[ServiceDependency]] = Field(default_factory=dict)
     enabled: bool = False
     retention_overrides: dict[str, int] = Field(default_factory=dict)
     label_problems: list[str] = Field(default_factory=list)

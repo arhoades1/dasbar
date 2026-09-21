@@ -67,11 +67,12 @@ dasbar backup <stack> --dry-run [--confirm-group-size]
 Loads the settings, discovers the stack and its `dasbar.*` labels from Docker, works out its backup group, and prints:
 
 - **Group:** the member stacks, and why each is linked (shared host path/dataset, or a declared `dasbar.depends_on` label)
+- **Dependency tree and order:** the stacks (and, inside a stack, the services) as a tree, then the order a real run would pause them (dependents first, in layers; entries on one line run in parallel) and unpause them (dependencies first)
 - **Volumes:** each volume's host path and, when ZFS is available, its dataset
 - **Steps:** what a real run would do, in order
 - **Warnings and blockers:** anything that would make a real run refuse to proceed
 
-It exits 1 if there are blockers: a stack in the group that isn't enabled (`dasbar.enable`), a bad or unknown `dasbar.*` label, a `dasbar.depends_on` naming a stack that isn't running anywhere, a volume inside a dataset rather than at its root, a volume not on any dataset, or a group larger than `groups.confirm_size_threshold` (override with `--confirm-group-size`).
+It exits 1 if there are blockers: a stack in the group that isn't enabled (`dasbar.enable`), a bad or unknown `dasbar.*` label, a dependency loop (`a -> b -> a`, shown with the path), a `dasbar.depends_on` naming a stack that isn't running anywhere, a volume inside a dataset rather than at its root, a volume not on any dataset, or a group larger than `groups.confirm_size_threshold` (override with `--confirm-group-size`).
 
 Without ZFS, dataset checks are skipped, and stacks are only grouped by identical host path.
 
@@ -91,6 +92,7 @@ services:
 - **Opt-in:** only stacks with `dasbar.enable: "true"` are backed up, and every stack in a backup group must be enabled, or the run refuses and names the one that isn't. `dasbar stacks` shows what is enabled.
 - **Dependencies:** `dasbar.depends_on` is a comma-separated list of stack (Compose project) names, and backing up either stack then pulls in the other. If a named stack has no containers on the host, the backup refuses rather than proceeding with an incomplete group.
 - **Strict:** any other `dasbar.*` label is an error, so a typo can't silently drop a dependency.
+- **Ordering:** stack order comes from `dasbar.depends_on`; service order inside a stack comes from Compose's own `depends_on`, which dasbar reads from the containers. See **Dependency ordering** in [docs/architecture.md](docs/architecture.md).
 
 dasbar reads these through the Docker API, like everything else it discovers, so it works the same however the stack was deployed (Arcane, Portainer, Dockge or `docker compose`) and never needs access to compose files. Labels are set when a container is created, so a change takes effect after the stack is redeployed.
 

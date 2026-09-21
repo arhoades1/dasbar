@@ -6,6 +6,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from dasbar.config import Config, RetentionPolicy
+from dasbar.graph import (
+    DependencyLoop,
+    Ordering,
+    build_group_ordering,
+    render_tree,
+    sequence,
+)
 from dasbar.groups import compute_group
 from dasbar.models import BackupGroup, StackDescriptor, VolumeMount
 from dasbar.snapshot import DatasetMatch, SnapshotBackend
@@ -28,6 +35,7 @@ class BackupPlan:
     zfs_checked: bool
     tag: str
     retention: dict[str, RetentionPolicy]
+    ordering: Ordering | None
     blockers: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -79,6 +87,12 @@ def build_plan(
             blockers.append(
                 f'{m} is not enabled (add the label dasbar.enable: "true" to one of its services)'
             )
+    ordering: Ordering | None = None
+    try:
+        ordering = build_group_ordering(group.members, stacks)
+    except DependencyLoop as exc:
+        blockers.append(str(exc))
+
     for member in group.members:
         for v in stacks[member].volumes:
             match = matches.get(v.source)
@@ -112,6 +126,7 @@ def build_plan(
         zfs_checked=zfs_checked,
         tag=f"dasbar-{target}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}",
         retention={m: config.retention_for(stacks[m].retention_overrides) for m in group.members},
+        ordering=ordering,
         blockers=blockers,
         warnings=warnings,
     )
@@ -140,6 +155,19 @@ def render_plan(plan: BackupPlan) -> str:
     for link in plan.group.links:
         lines.append(f"      linked: {link}")
 
+    if plan.ordering:
+        o = plan.ordering
+        lines += ["", "Dependency tree:"] + [f"  {line}" for line in render_tree(o.forest)]
+        for member in plan.group.members:
+            inner = o.stacks[member]
+            if len(inner.layers) > 1:
+                lines.append(f"  services of {member}:")
+                lines += [f"    {line}" for line in render_tree(inner.forest, root=member)]
+        lines += ["", "Pause order (dependents first; entries on one line run in parallel):"]
+        lines += _order_lines(o.pause_steps())
+        lines += ["Unpause order (dependencies first; also the restore start order):"]
+        lines += _order_lines(o.unpause_steps())
+
     lines += ["", "Volumes:"]
     if not plan.volumes:
         lines.append("  (none)")
@@ -161,9 +189,9 @@ def render_plan(plan: BackupPlan) -> str:
         "",
         "Steps that a real run would perform:",
         "  1. write in-flight journal entry",
-        f"  2. pause {len(plan.running_containers)} running container(s) across the group",
+        f"  2. pause {len(plan.running_containers)} running container(s), in the pause order above",
         f"  3. zfs snapshot {datasets}   (single atomic call)",
-        "  4. unpause everything, then update the journal",
+        "  4. unpause in the unpause order above, then update the journal",
         f"  5. restic backup, per stack, from the snapshot: {stacks}",
         "  6. write a manifest per stack"
         + (" (shared group_id)" if len(plan.group.members) > 1 else ""),
@@ -178,3 +206,11 @@ def render_plan(plan: BackupPlan) -> str:
     else:
         lines += ["", "No blockers found."]
     return "\n".join(lines)
+
+
+def _order_lines(steps: list[list[tuple[str, list[list[str]]]]]) -> list[str]:
+    return [
+        f"  {i}. "
+        + " | ".join(f"{stack} [{sequence(service_layers)}]" for stack, service_layers in step)
+        for i, step in enumerate(steps, 1)
+    ]

@@ -101,14 +101,14 @@ flowchart TD
     E -- No --> E1["Fail loudly:\npath is a subdirectory of a shared dataset"]
     E -- Yes --> F["groups.py: scan host for dataset-sharing\n+ declared dasbar.depends_on labels"]
     F --> G[Compute BackupGroup transitive closure]
-    G --> G2{Every group member\nenabled, no label problems,\nno missing dependency?}
+    G --> G2{Every group member\nenabled, no label problems,\nno missing dependency\nor dependency loop?}
     G2 -- No --> G3["Refuse: name the members\nor labels at fault"]
     G2 -- Yes --> H{Group size over\nconfig threshold?}
     H -- "Yes, no --confirm-group-size" --> H1["Abort:\nrerun with --confirm-group-size"]
     H -- "No / confirmed" --> I["state.py: write journal entry\n(pre-pause)"]
-    I --> J["docker_ctl: pause every container\nin every group member"]
+    I --> J["docker_ctl: pause in dependency order\n(dependents first, layer by layer)"]
     J --> K["zfs snapshot ds1@tag ds2@tag ...\n(single atomic call)"]
-    K --> L["docker_ctl: unpause everything\n(guaranteed via finally)"]
+    K --> L["docker_ctl: unpause, dependencies first\n(guaranteed via finally)"]
     L --> M["state.py: update journal\n(snapshot done, unpaused)"]
     M --> N["For each group member:\nrestic backup --json from resolve_path()"]
     N --> O["docker inspect digests;\narchive image or record digest per policy"]
@@ -142,8 +142,8 @@ flowchart TD
     H --> I["restic restore into\nthe fresh dataset(s)"]
     I --> J["Reconstruct compose file,\n.env, secrets from manifest"]
     J --> K["Resolve images:\nload archived tar, or pull by digest"]
-    K --> L["Stack-level topo sort\nby dasbar.depends_on\n(group restores only)"]
-    L --> M["Per stack: service-level topo sort\nby depends_on"]
+    K --> L["Stack layers from dasbar.depends_on\n(dependencies first; group restores only)"]
+    L --> M["Per stack: service layers from\ncom.docker.compose.depends_on"]
     M --> N["docker compose up\nin resolved order"]
     N --> O{Healthcheck / readiness\npoll passes per service?}
     O -- "No (timeout)" --> O1["Fail loudly:\nreport which service never became ready"]
