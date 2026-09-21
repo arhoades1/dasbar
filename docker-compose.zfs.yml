@@ -1,0 +1,16 @@
+# ZFS-host overlay. Layer this on top of docker-compose.yml when running
+# against the real homelab/TrueNAS SCALE server so dasbar's `zfs` subcommands
+# and docker-py calls can act directly on the host, without --privileged
+# (see docs/architecture.md, "Packaging & host access"):
+#
+#   docker compose -f docker-compose.yml -f docker-compose.zfs.yml run --rm dasbar backup my-stack
+#
+# If this narrower pid/device setup doesn't work on your host, the fallback
+# is `privileged: true` instead of `pid`/`devices` below (see docs/architecture.md,
+# "Open design decisions").
+
+services:
+  dasbar:
+    pid: host
+    devices:
+      - /dev/zfs

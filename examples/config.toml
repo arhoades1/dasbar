@@ -1,0 +1,27 @@
+# Example dasbar config. Copy to /etc/dasbar/config.toml on the host (the
+# path the docker-compose.yml example bind-mounts into the container) and
+# adjust for your environment. See docs/cli-and-config.md for the full schema.
+
+[repo]
+location = "sftp:backup-host:/repos/dasbar"
+password_file = "/etc/dasbar/restic-password"
+
+[snapshot]
+tag_prefix = "dasbar"
+restore_dataset_root = "pool/dasbar-restore"
+
+[images]
+archive_by_default = true
+archive_size_limit_mb = 2048
+
+[retention]
+default = { keep_daily = 7, keep_weekly = 4, keep_monthly = 6 }
+
+[retention.overrides.postgres-stack]
+keep_daily = 14
+
+[groups]
+confirm_size_threshold = 5
+
+[stacks]
+exclude = ["scratch-test-stack"]

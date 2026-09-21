@@ -1,0 +1,33 @@
+from __future__ import annotations
+
+from pydantic import BaseModel, Field
+
+
+class ContainerInfo(BaseModel):
+    name: str
+    service: str
+    running: bool
+
+
+class VolumeMount(BaseModel):
+    container: str
+    service: str
+    type: str
+    source: str
+    destination: str
+    name: str | None = None
+
+
+class StackDescriptor(BaseModel):
+    name: str
+    compose_files: list[str] = Field(default_factory=list)
+    containers: list[ContainerInfo] = Field(default_factory=list)
+    volumes: list[VolumeMount] = Field(default_factory=list)
+    declared_depends_on: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class BackupGroup(BaseModel):
+    members: list[str]
+    links: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)

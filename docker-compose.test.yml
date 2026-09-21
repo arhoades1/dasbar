@@ -1,0 +1,13 @@
+# Test overlay: lets the dasbar container read the test stacks' compose files
+# (to find x-dasbar depends_on). Docker records each stack's compose path as a
+# host path, so the directory is mounted at the identical path inside the
+# container. Run from the repo root:
+#
+#   testing/stacks.sh up
+#   docker compose -f docker-compose.yml -f docker-compose.test.yml \
+#       run --rm dasbar backup dasbar-test-app --dry-run
+
+services:
+  dasbar:
+    volumes:
+      - ${PWD}/testing/stacks:${PWD}/testing/stacks:ro

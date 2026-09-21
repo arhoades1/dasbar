@@ -1,0 +1,171 @@
+"""Builds and renders the backup plan; used by `dasbar backup --dry-run`."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+from dasbar.groups import compute_group
+from dasbar.models import BackupGroup, StackDescriptor, VolumeMount
+from dasbar.snapshot import DatasetMatch, SnapshotBackend
+
+DEFAULT_CONFIRM_SIZE_THRESHOLD = 5
+
+
+@dataclass
+class VolumePlan:
+    stack: str
+    volume: VolumeMount
+    match: DatasetMatch | None
+    status: str  # ok | inside-dataset | no-dataset | unchecked
+
+
+@dataclass
+class BackupPlan:
+    target: str
+    group: BackupGroup
+    stacks: dict[str, StackDescriptor]
+    volumes: list[VolumePlan]
+    zfs_checked: bool
+    tag: str
+    blockers: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def running_containers(self) -> list[str]:
+        return [
+            c.name for m in self.group.members for c in self.stacks[m].containers if c.running
+        ]
+
+    @property
+    def datasets(self) -> list[str]:
+        return sorted({v.match.name for v in self.volumes if v.match})
+
+
+def build_plan(
+    target: str,
+    stacks: dict[str, StackDescriptor],
+    backend: SnapshotBackend,
+    confirm_group_size: bool = False,
+    size_threshold: int = DEFAULT_CONFIRM_SIZE_THRESHOLD,
+) -> BackupPlan:
+    warnings: list[str] = []
+    zfs_checked = False
+    try:
+        zfs_checked = backend.is_available()
+        if zfs_checked:
+            backend.find_dataset("/")
+    except Exception as exc:
+        zfs_checked = False
+        warnings.append(f"ZFS check failed ({exc}); treating ZFS as unavailable")
+
+    matches: dict[str, DatasetMatch | None] = {}
+    if zfs_checked:
+        for stack in stacks.values():
+            for v in stack.volumes:
+                matches.setdefault(v.source, backend.find_dataset(v.source))
+
+    def share_key(source: str) -> str:
+        match = matches.get(source)
+        return f"dataset {match.name}" if match and match.exact else f"path {source}"
+
+    group = compute_group(target, stacks, share_key)
+
+    volumes: list[VolumePlan] = []
+    blockers: list[str] = []
+    for member in group.members:
+        for v in stacks[member].volumes:
+            match = matches.get(v.source)
+            if not zfs_checked:
+                status = "unchecked"
+            elif match is None:
+                status = "no-dataset"
+                blockers.append(f"{member}: {v.source} is not on any ZFS dataset")
+            elif not match.exact:
+                status = "inside-dataset"
+                blockers.append(
+                    f"{member}: {v.source} is a subdirectory of dataset {match.name} "
+                    f"({match.mountpoint}), not a dataset root, so it cannot be snapshotted "
+                    "independently"
+                )
+            else:
+                status = "ok"
+            volumes.append(VolumePlan(member, v, match, status))
+
+    if not zfs_checked:
+        warnings.append(
+            "ZFS is not available here: dataset checks skipped, and stacks sharing a dataset "
+            "are only detected when they share an identical host path"
+        )
+    warnings += group.warnings
+    for member in group.members:
+        warnings += [f"{member}: {w}" for w in stacks[member].warnings]
+
+    plan = BackupPlan(
+        target=target,
+        group=group,
+        stacks=stacks,
+        volumes=volumes,
+        zfs_checked=zfs_checked,
+        tag=f"dasbar-{target}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}",
+        blockers=blockers,
+        warnings=warnings,
+    )
+    if len(plan.running_containers) > size_threshold and not confirm_group_size:
+        plan.blockers.append(
+            f"group would pause {len(plan.running_containers)} containers (threshold "
+            f"{size_threshold}); rerun with --confirm-group-size"
+        )
+    return plan
+
+
+def render_plan(plan: BackupPlan) -> str:
+    lines = [f"Backup plan for stack '{plan.target}' (dry run: nothing is paused or changed)", ""]
+
+    lines.append(f"Group: {len(plan.group.members)} stack(s), "
+                 f"{len(plan.running_containers)} running container(s)")
+    for member in plan.group.members:
+        s = plan.stacks[member]
+        running = sum(c.running for c in s.containers)
+        lines.append(f"  - {member} ({running}/{len(s.containers)} containers running)")
+    for link in plan.group.links:
+        lines.append(f"      linked: {link}")
+
+    lines += ["", "Volumes:"]
+    if not plan.volumes:
+        lines.append("  (none)")
+    for vp in plan.volumes:
+        where = {
+            "ok": f"dataset {vp.match.name}" if vp.match else "",
+            "inside-dataset": f"INSIDE dataset {vp.match.name}" if vp.match else "",
+            "no-dataset": "NOT on a ZFS dataset",
+            "unchecked": "ZFS not checked",
+        }[vp.status]
+        lines.append(
+            f"  - {vp.stack}/{vp.volume.service}: {vp.volume.source} -> "
+            f"{vp.volume.destination}  [{where}]"
+        )
+
+    datasets = " ".join(f"{d}@{plan.tag}" for d in plan.datasets) or "<one ref per dataset>"
+    stacks = ", ".join(plan.group.members)
+    lines += [
+        "",
+        "Steps that a real run would perform:",
+        "  1. write in-flight journal entry",
+        f"  2. pause {len(plan.running_containers)} running container(s) across the group",
+        f"  3. zfs snapshot {datasets}   (single atomic call)",
+        "  4. unpause everything, then update the journal",
+        f"  5. restic backup, per stack, from the snapshot: {stacks}",
+        "  6. write a manifest per stack"
+        + (" (shared group_id)" if len(plan.group.members) > 1 else ""),
+        "  7. destroy the shared snapshot, then restic forget --prune per stack",
+        "  8. clear the journal entry",
+    ]
+
+    if plan.warnings:
+        lines += ["", "Warnings:"] + [f"  ! {w}" for w in plan.warnings]
+    if plan.blockers:
+        lines += ["", "A real run would refuse to proceed:"] + [f"  x {b}" for b in plan.blockers]
+    else:
+        lines += ["", "No blockers found."]
+    return "\n".join(lines)

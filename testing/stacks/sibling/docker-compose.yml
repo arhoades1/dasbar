@@ -1,0 +1,11 @@
+# Mounts the cache stack's data directory, so it shares a host path with
+# dasbar-test-cache. That forces the two into one coordinated backup group
+# without any x-dasbar declaration.
+name: dasbar-test-sibling
+
+services:
+  reader:
+    image: busybox
+    command: ["sleep", "infinity"]
+    volumes:
+      - ../cache/data/redis:/shared:ro

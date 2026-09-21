@@ -1,0 +1,20 @@
+# Multi-volume stack (db data + a second db volume) that depends on the cache
+# stack. The x-dasbar declaration means backing up either stack pulls in the
+# other.
+name: dasbar-test-app
+
+x-dasbar:
+  depends_on: [dasbar-test-cache]
+
+services:
+  web:
+    image: nginx:alpine
+    volumes:
+      - ./data/html:/usr/share/nginx/html
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: test
+    volumes:
+      - ./data/pgdata:/var/lib/postgresql/data
+      - ./data/pgwal:/var/lib/postgresql/wal

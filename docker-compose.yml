@@ -1,0 +1,42 @@
+# Base compose file for running dasbar itself (not one of the stacks it
+# backs up). This file alone works on any Docker host, including one
+# without ZFS — handy for testing the CLI/packaging before deploying to the
+# real ZFS server. It won't do anything useful for `backup`/`restore`/etc.
+# without ZFS underneath; for that, layer docker-compose.zfs.yml on top
+# (see that file for the full command).
+#
+# dasbar is a one-shot CLI, not a long-running service: use
+# `docker compose run --rm dasbar <command> ...` for ad-hoc invocations, and
+# put that same invocation on a host cron entry for scheduled backups —
+# cron one representative member per coordinated group, not every member
+# independently (see docs/architecture.md, "Coordinated backup groups").
+#
+# Before running:
+#   sudo mkdir -p /etc/dasbar /var/lib/dasbar
+#   sudo cp examples/config.toml /etc/dasbar/config.toml
+#   echo "<restic repo password>" | sudo tee /etc/dasbar/restic-password
+#   sudo chmod 600 /etc/dasbar/config.toml /etc/dasbar/restic-password
+#
+# Local smoke test (no ZFS required):
+#   docker compose run --rm dasbar --version
+#   docker compose run --rm dasbar backup my-stack   # fails past the stub for now anyway
+
+services:
+  dasbar:
+    build: .
+    image: dasbar:latest
+    container_name: dasbar
+
+    volumes:
+      # Control the host's containers (pause/unpause, inspect).
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Static config (config.toml, restic-password) — read-only.
+      - /etc/dasbar:/etc/dasbar:ro
+      # In-flight operation journal: must survive container recreation, so a
+      # crash mid-run can still be found and cleaned up by `dasbar recover`.
+      - /var/lib/dasbar:/var/lib/dasbar
+
+    # This is a CLI tool, not a service — don't restart it automatically.
+    restart: "no"
+
+    command: ["--help"]
