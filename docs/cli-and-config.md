@@ -81,7 +81,7 @@ Global flags on every command: `--config PATH` (optional; default `/etc/dasbar/c
 | `dasbar restore <stack>` | stack name | `--snapshot ID` \| `--latest` (default) \| `--at TIMESTAMP`, `--dry-run`, `--yes` | Restores a stack — and its whole group, if the chosen backup was a group backup — from its manifest | config, backup, manifest, snapshot/zfs_backend, docker_ctl, restore |
 | `dasbar list [stack]` | optional stack filter | `--json`, `--group GROUP_ID` | Lists backups, queried live from restic (tags + manifest sidecars) — never a local index | config, backup |
 | `dasbar verify <stack>` | stack name | `--snapshot ID`, `--deep` | `restic check` + manifest schema validation; `--deep` adds a scratch restore-and-boot | config, backup, manifest, restore |
-| `dasbar inspect <stack>` | stack name | `--json` | Read-only: shows the resolved StackDescriptor, dataset mapping, and computed BackupGroup — no pause, no snapshot | config, discovery, groups |
+| `dasbar inspect <stack>` | stack name | `--json` | Read-only: shows the resolved StackDescriptor, dataset mapping, and computed BackupGroup — no pause, no snapshot | discovery, groups, snapshot/zfs_backend |
 | `dasbar recover` | none | `--dry-run`, `--yes` | Finds orphaned journal entries, unpauses the containers they name, destroys orphaned snapshots | state, docker_ctl, snapshot/zfs_backend |
 | `dasbar stacks` | none | — | Read-only: lists every Compose stack on the host, whether it is enabled (`dasbar.enable`), and its declared dependencies and label problems | discovery |
 | `dasbar config validate` | none | — | Validates the effective global settings (environment variables over the optional config.toml), reports errors, no side effects | config |

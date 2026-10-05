@@ -1,10 +1,12 @@
 # dasbar
 
+**D**ocker **A**tomic **S**napshots, **B**ackups, **A**nd **R**ecovery.
+
 Whole-stack Docker Compose backup and recovery. dasbar pauses a stack, takes an atomic ZFS snapshot of its volumes, unpauses it immediately, then backs the frozen snapshot up with restic. Downtime is bounded by snapshot time, not data size.
 
 Stacks that share a ZFS dataset, or that declare a dependency on each other, are backed up together as one coordinated group.
 
-**Status:** early development. Only `backup --dry-run` and `config validate` are implemented; every other command is a stub that exits with "not implemented". See [architecture.md](docs/architecture.md) for the design and phase plan, and [cli-and-config.md](docs/cli-and-config.md) for the config schema and command flows.
+**Status:** early development. Only `backup --dry-run`, `stacks`, `inspect`, and `config validate` are implemented; every other command is a stub that exits with "not implemented". See [architecture.md](docs/architecture.md) for the design and phase plan, and [cli-and-config.md](docs/cli-and-config.md) for the config schema and command flows.
 
 ## Install
 
@@ -53,7 +55,7 @@ Global flags on every command: `--config PATH` (optional config file; default `/
 | `dasbar restore <stack>` | stub | Restores a stack (and its whole group, if it was a group backup) from a backup |
 | `dasbar list [stack]` | stub | Lists backups, queried live from restic |
 | `dasbar verify <stack>` | stub | Checks repo integrity and manifests; `--deep` does a scratch restore and boot |
-| `dasbar inspect <stack>` | stub | Read-only view of the resolved stack, dataset mapping and backup group |
+| `dasbar inspect <stack>` | implemented | Read-only view of the resolved stack, dataset mapping and backup group |
 | `dasbar recover` | stub | Unpauses containers and cleans up snapshots left by a killed run |
 | `dasbar stacks` | implemented | Lists the Compose stacks on this host and whether each is enabled for backup (`dasbar.enable`) |
 | `dasbar config validate` | implemented | Validates the effective settings (environment variables over the optional config file) and checks the password file and local repo directory |
@@ -75,6 +77,14 @@ Loads the settings, discovers the stack and its `dasbar.*` labels from Docker, w
 It exits 1 if there are blockers: a stack in the group that isn't enabled (`dasbar.enable`), a bad or unknown `dasbar.*` label, a dependency loop (`a -> b -> a`, shown with the path), a `dasbar.depends_on` naming a stack that isn't running anywhere, a volume inside a dataset rather than at its root, a volume not on any dataset, or a group larger than `groups.confirm_size_threshold` (override with `--confirm-group-size`).
 
 Without ZFS, dataset checks are skipped, and stacks are only grouped by identical host path.
+
+### `inspect`
+
+```
+dasbar inspect <stack> [--json]
+```
+
+Shows what dasbar already knows about a single stack, without computing a backup plan: its containers and `dasbar.*` labels, each volume's dataset mapping, and the backup group it would be pulled into. Unlike `backup --dry-run`, it never computes pause/resume ordering or retention, never generates a snapshot tag, and never reports the blockers that would stop a real run from proceeding — it's a lookup, not a rehearsal of what a backup would do. Always exits 0; any `dasbar.depends_on` pointing at a stack that doesn't exist is reported under "Problems" rather than causing a failure.
 
 ### Per-stack settings: labels
 

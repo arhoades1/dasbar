@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -16,6 +17,59 @@ from dasbar.graph import (
 from dasbar.groups import compute_group
 from dasbar.models import BackupGroup, StackDescriptor, VolumeMount
 from dasbar.snapshot import DatasetMatch, SnapshotBackend
+
+
+@dataclass
+class DatasetResolution:
+    zfs_checked: bool
+    matches: dict[str, DatasetMatch | None]
+    share_key: Callable[[str], str]
+    warnings: list[str] = field(default_factory=list)
+
+
+def resolve_datasets(stacks: dict[str, StackDescriptor], backend: SnapshotBackend) -> DatasetResolution:
+    """Check ZFS once, then resolve every volume on the host to its dataset.
+
+    Shared by `build_plan` and `dasbar inspect`, which both need to see every
+    stack's volumes (not just the target's) to detect dataset sharing.
+    """
+    warnings: list[str] = []
+    zfs_checked = False
+    try:
+        zfs_checked = backend.is_available()
+        if zfs_checked:
+            backend.find_dataset("/")
+    except Exception as exc:
+        zfs_checked = False
+        warnings.append(f"ZFS check failed ({exc}); treating ZFS as unavailable")
+
+    matches: dict[str, DatasetMatch | None] = {}
+    if zfs_checked:
+        for stack in stacks.values():
+            for v in stack.volumes:
+                matches.setdefault(v.source, backend.find_dataset(v.source))
+    else:
+        warnings.append(
+            "ZFS is not available here: dataset checks skipped, and stacks sharing a dataset "
+            "are only detected when they share an identical host path"
+        )
+
+    def share_key(source: str) -> str:
+        match = matches.get(source)
+        return f"dataset {match.name}" if match and match.exact else f"path {source}"
+
+    return DatasetResolution(zfs_checked, matches, share_key, warnings)
+
+
+def volume_status(match: DatasetMatch | None, zfs_checked: bool) -> str:
+    """ok | inside-dataset | no-dataset | unchecked, for a volume's dataset match."""
+    if not zfs_checked:
+        return "unchecked"
+    if match is None:
+        return "no-dataset"
+    if not match.exact:
+        return "inside-dataset"
+    return "ok"
 
 
 @dataclass
@@ -57,27 +111,14 @@ def build_plan(
     config: Config,
     confirm_group_size: bool = False,
 ) -> BackupPlan:
-    warnings: list[str] = []
-    zfs_checked = False
-    try:
-        zfs_checked = backend.is_available()
-        if zfs_checked:
-            backend.find_dataset("/")
-    except Exception as exc:
-        zfs_checked = False
-        warnings.append(f"ZFS check failed ({exc}); treating ZFS as unavailable")
+    resolution = resolve_datasets(stacks, backend)
+    zfs_checked, matches, warnings = (
+        resolution.zfs_checked,
+        resolution.matches,
+        list(resolution.warnings),
+    )
 
-    matches: dict[str, DatasetMatch | None] = {}
-    if zfs_checked:
-        for stack in stacks.values():
-            for v in stack.volumes:
-                matches.setdefault(v.source, backend.find_dataset(v.source))
-
-    def share_key(source: str) -> str:
-        match = matches.get(source)
-        return f"dataset {match.name}" if match and match.exact else f"path {source}"
-
-    group = compute_group(target, stacks, share_key)
+    group = compute_group(target, stacks, resolution.share_key)
 
     volumes: list[VolumePlan] = []
     blockers: list[str] = list(group.missing_dependencies)
@@ -96,27 +137,16 @@ def build_plan(
     for member in group.members:
         for v in stacks[member].volumes:
             match = matches.get(v.source)
-            if not zfs_checked:
-                status = "unchecked"
-            elif match is None:
-                status = "no-dataset"
+            status = volume_status(match, zfs_checked)
+            if status == "no-dataset":
                 blockers.append(f"{member}: {v.source} is not on any ZFS dataset")
-            elif not match.exact:
-                status = "inside-dataset"
+            elif status == "inside-dataset":
                 blockers.append(
                     f"{member}: {v.source} is a subdirectory of dataset {match.name} "
                     f"({match.mountpoint}), not a dataset root, so it cannot be snapshotted "
                     "independently"
                 )
-            else:
-                status = "ok"
             volumes.append(VolumePlan(member, v, match, status))
-
-    if not zfs_checked:
-        warnings.append(
-            "ZFS is not available here: dataset checks skipped, and stacks sharing a dataset "
-            "are only detected when they share an identical host path"
-        )
 
     plan = BackupPlan(
         target=target,

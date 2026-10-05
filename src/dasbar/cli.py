@@ -7,6 +7,7 @@ subcommand is a stub until its corresponding implementation phase
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import docker
@@ -21,7 +22,9 @@ from dasbar.config import (
     load_config,
 )
 from dasbar.discovery import discover_all
-from dasbar.plan import build_plan, render_plan
+from dasbar.groups import compute_group
+from dasbar.models import BackupGroup, StackDescriptor
+from dasbar.plan import DatasetResolution, build_plan, render_plan, resolve_datasets, volume_status
 from dasbar.snapshot.zfs_backend import ZFSBackend
 
 app = typer.Typer(
@@ -96,7 +99,7 @@ def backup(
     _not_implemented("backup", "Phase 8")
 
 
-def _dry_run_backup(config: Config, stack: str, confirm_group_size: bool) -> None:
+def _discover_or_exit(stack: str) -> dict[str, StackDescriptor]:
     try:
         stacks = discover_all(docker.from_env())
     except docker.errors.DockerException as exc:
@@ -111,7 +114,11 @@ def _dry_run_backup(config: Config, stack: str, confirm_group_size: bool) -> Non
             err=True,
         )
         raise typer.Exit(code=1)
+    return stacks
 
+
+def _dry_run_backup(config: Config, stack: str, confirm_group_size: bool) -> None:
+    stacks = _discover_or_exit(stack)
     plan = build_plan(stack, stacks, ZFSBackend(), config, confirm_group_size)
     typer.echo(render_plan(plan))
     if plan.blockers:
@@ -177,8 +184,93 @@ def inspect(
     stack: str = typer.Argument(..., help="Name of the stack to inspect."),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Show the resolved StackDescriptor, dataset mapping, and BackupGroup."""
-    _not_implemented("inspect", "Phase 3")
+    """Show the resolved stack, its dataset mapping, and its backup group. No pause, no snapshot."""
+    stacks = _discover_or_exit(stack)
+    resolution = resolve_datasets(stacks, ZFSBackend())
+    group = compute_group(stack, stacks, resolution.share_key)
+
+    if json_output:
+        typer.echo(json.dumps(_inspect_payload(stack, stacks, group, resolution), indent=2))
+    else:
+        typer.echo(_render_inspect(stack, stacks, group, resolution))
+
+
+def _inspect_payload(
+    stack: str,
+    stacks: dict[str, StackDescriptor],
+    group: BackupGroup,
+    resolution: DatasetResolution,
+) -> dict:
+    descriptor = stacks[stack]
+    volumes = []
+    for v in descriptor.volumes:
+        match = resolution.matches.get(v.source)
+        volumes.append(
+            {
+                "service": v.service,
+                "type": v.type,
+                "source": v.source,
+                "destination": v.destination,
+                "status": volume_status(match, resolution.zfs_checked),
+                "dataset": match.name if match else None,
+            }
+        )
+    return {
+        "stack": stack,
+        "enabled": descriptor.enabled,
+        "containers": [c.model_dump() for c in descriptor.containers],
+        "declared_depends_on": descriptor.declared_depends_on,
+        "retention_overrides": descriptor.retention_overrides,
+        "label_problems": descriptor.label_problems,
+        "volumes": volumes,
+        "zfs_checked": resolution.zfs_checked,
+        "group": group.model_dump(),
+        "warnings": resolution.warnings,
+    }
+
+
+def _render_inspect(
+    stack: str,
+    stacks: dict[str, StackDescriptor],
+    group: BackupGroup,
+    resolution: DatasetResolution,
+) -> str:
+    descriptor = stacks[stack]
+    lines = [f"Stack '{stack}'", f"  enabled: {'yes' if descriptor.enabled else 'no'}", "  containers:"]
+    for c in descriptor.containers:
+        lines.append(f"    - {c.name} (service: {c.service}, {'running' if c.running else 'stopped'})")
+    if descriptor.declared_depends_on:
+        lines.append(f"  declared depends_on: {', '.join(descriptor.declared_depends_on)}")
+    if descriptor.retention_overrides:
+        overrides = ", ".join(f"{k}={v}" for k, v in descriptor.retention_overrides.items())
+        lines.append(f"  retention overrides: {overrides}")
+    lines.append(f"  label problems: {'; '.join(descriptor.label_problems) or '(none)'}")
+
+    lines += ["", "Volumes:"]
+    if not descriptor.volumes:
+        lines.append("  (none)")
+    for v in descriptor.volumes:
+        match = resolution.matches.get(v.source)
+        status = volume_status(match, resolution.zfs_checked)
+        where = {
+            "ok": f"dataset {match.name}" if match else "",
+            "inside-dataset": f"INSIDE dataset {match.name}" if match else "",
+            "no-dataset": "NOT on a ZFS dataset",
+            "unchecked": "ZFS not checked",
+        }[status]
+        lines.append(f"  - {v.service}: {v.source} -> {v.destination}  [{where}]")
+
+    lines += ["", f"Backup group: {len(group.members)} member(s)"]
+    for member in group.members:
+        lines.append(f"  - {member}" + ("  (this stack)" if member == stack else ""))
+    for link in group.links:
+        lines.append(f"      linked: {link}")
+
+    if group.missing_dependencies:
+        lines += ["", "Problems:"] + [f"  x {p}" for p in group.missing_dependencies]
+    if resolution.warnings:
+        lines += ["", "Warnings:"] + [f"  ! {w}" for w in resolution.warnings]
+    return "\n".join(lines)
 
 
 @app.command()
