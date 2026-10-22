@@ -29,4 +29,11 @@ services:
       RESTIC_PASSWORD_COMMAND: echo dasbar-test-only-password
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      # Every pool's mountpoints, at the same paths as the host: snapshots are
+      # read from <mountpoint>/.zfs/snapshot/. rslave keeps datasets mounted
+      # later visible too.
+      - /mnt:/mnt:rslave
+      # The in-flight journal; must survive recreating the container so
+      # `dasbar recover` can still find an interrupted run.
+      - /var/lib/dasbar:/var/lib/dasbar
       - ${DASBAR_TEST_REPO:?set DASBAR_TEST_REPO, see .env.example}:/repo
