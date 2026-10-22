@@ -15,9 +15,12 @@ A few technical words, tools, and concepts come up throughout this document. The
 - **Dependency** — a relationship where one stack or service needs another to already be running, or already paused, before it can proceed.
 - **Docker** — the software that runs and manages containers on a host machine.
 - **Docker Compose / stack** — a group of related containers (for example, a web server and its database) that are defined, deployed, and managed together as one declaritive unit.
+- **Journal** — a small record that DASBAR writes to disk before it pauses anything and removes when a backup finishes cleanly; if a backup is interrupted, the leftover record is what allows the interruption to be detected and undone.
 - **JSON** — a structured text format that's easy for other programs to read; offered as an alternative to DASBAR's plain-text output.
 - **Label** — a small piece of metadata attached to a container, which DASBAR reads to learn whether to back it up and how.
+- **Manifest** — a record stored with each stack's backup that describes what the stack consisted of when it was captured: its containers, their settings, where each piece of data came from, and which backups were captured together.
 - **Restic** — the backup tool DASBAR hands frozen data off to for the actual transfer, deduplication, and encryption.
+- **Retention** — the rule that decides how many older backups are kept (for example, a number of daily, weekly, and monthly backups) before the oldest are removed.
 - **Snapshot** — a frozen, read-only copy of storage as it existed at one specific instant in time.
 - **Volume** — the place on disk where a container's persistent data (anything that should survive a restart) actually lives.
 - **ZFS** — a common filesystem capable of taking fast, space-efficient, copy-on-write snapshots, which this tool relies on to freeze data without meaningful downtime.
@@ -34,13 +37,13 @@ DASBAR is organized around a handful of distinct operations. What follows descri
 
 - **Backup** — `dasbar backup <stack>`. Pauses the stack — and anything grouped with it — takes the snapshot, resumes immediately, and sends the frozen copy off to the backup destination. The flag `--dry-run` shows which other stacks would be swept in, the order everything would be paused and resumed, which parts of their storage are actually safe to snapshot, and anything that would stop it from proceeding — all without actually modifying anything.
 
-- **List backups** — `dasbar list <stack>`. Would show what backups exist for a stack, read directly from the backup destination.
+- **List backups** — `dasbar list [stack]`. Shows what backups exist, optionally for a single stack, read directly from the backup destination.
 
-- **Verify** — `dasbar verify <stack>`. Would check that a backup is intact, and optionally go a step further by actually restoring it into a scratch area to confirm the stack comes back up.
+- **Verify** — `dasbar verify <stack>`. Checks that a backup is intact, and optionally go a step further by actually restoring it into a scratch area to confirm the stack comes back up.
 
-- **Restore** — `dasbar restore <stack>`. Would bring a stack — and anything that was backed up together with it — back from a previous backup.
+- **Restore** — `dasbar restore <stack>`. Brings a stack — and anything that was backed up together with it — back from a previous backup.
 
-- **Recover** — `dasbar recover`. Would clean up after a backup that was interrupted partway through — for example if DASBAR was killed while a stack was still paused — by resuming anything left paused and discarding any snapshot that never got used.
+- **Recover** — `dasbar recover`. Cleans up after a backup that was interrupted partway through — for example if DASBAR was killed while a stack was still paused — by resuming anything left paused and discarding any snapshot that never got used.
 
 ### Implementation Status
 
@@ -48,11 +51,11 @@ DASBAR is organized around a handful of distinct operations. What follows descri
 - [x] Inspect (`dasbar inspect <stack>`)
 - [x] Check configuration (`dasbar config validate`)
 - [x] Run a backup dry-run (`dasbar backup <stack> --dry-run`)
-- [ ] Run a backup (`dasbar backup <stack>`)
-- [ ] List backups (`dasbar list <stack>`)
+- [x] Run a backup (`dasbar backup <stack>`)
+- [x] List backups (`dasbar list [stack]`)
 - [ ] Verify (`dasbar verify <stack>`)
 - [ ] Restore (`dasbar restore <stack>`)
-- [ ] Recover (`dasbar recover`)
+- [x] Recover (`dasbar recover`)
 
 Let's look into these processes in further detail.
 
@@ -147,6 +150,67 @@ Since no data is copied during this process, creating the snapshot is extremely 
 
 At this point the stack is already running again, so the backup itself proceeds without causing any further downtime. Each stack's snapshot is handed off to a tool called Restic which deduplicates the data, encrypts it, and transfers only what has changed since the previous backup — minimizing the amount of storage needed along with less data traffic and less processing time. The local snapshot is discarded after every stack in the group has finished its backup.
 
+### Presenting Snapshots at a Fixed Location
+
+Restic decides what has changed by comparing the data against the previous backup of the same stack, and it recognizes that previous backup by the location the data was read from. A ZFS snapshot is reachable at a location that includes the snapshot's name, and DASBAR gives every snapshot a new name. Without further action, each backup would therefore look unrelated to the one before it, and restic would read and process every file again each time.
+
+To avoid this, DASBAR makes each snapshot visible, as read-only, at a fixed location that depends only on the stack and the storage involved, and hands that location to restic. Once the stack's backup finishes, the fixed location is removed. A similar adjustment applies to the name of the machine: restic records it with each backup, and a container receives a new name whenever it is recreated, so DASBAR records every backup under one constant name.
+
+```mermaid
+flowchart LR
+    S1["Snapshot from Monday<br/>(name changes every run)"]
+    S2["Snapshot from Tuesday<br/>(name changes every run)"]
+    F["Fixed read-only location<br/>for the stack"]
+    R["Restic compares against<br/>the previous backup"]
+
+    S1 --> F
+    S2 --> F
+    F --> R
+```
+
+In testing, the first backup of **dasbar-test-app** transferred its full data (roughly 15 MB), while the following backup transferred only what had changed (roughly 30 KB).
+
+### The Manifest
+
+The backed-up data alone is not enough to rebuild a stack. A restore also needs to know which containers existed, how they were configured, which versions of their software they used, and which backed-up folder belongs to which volume. DASBAR therefore stores a manifest with each stack's data, inside the same backup, containing:
+
+- **The group:** a unique identifier shared by every stack backed up in the same run, the names of those stacks, and the name of the snapshot they were captured in. This is what makes it possible to tell later which backups were captured at the same instant.
+- **The volumes:** where each volume originally lived, where its container expected to find it, and where its data sits inside the backup.
+- **The containers:** each container's full configuration as Docker reports it, and the identity of the software image it was created from.
+- **The Compose files:** the stack's Compose file and its `.env` file, when DASBAR is able to read them. When it cannot, the manifest records that they were unavailable.
+
+The manifest is stored inside the encrypted backup. Container configuration can include passwords supplied to the container as settings, so the backup destination should be treated as holding sensitive information.
+
+If the manifest for a stack cannot be built, that stack's backup is reported as failed, because a backup that cannot be restored properly is not considered a valid one.
+
+### Retention and Cleanup
+
+After every stack in the group has been sent to the backup destination, whether successfully or not, the shared snapshot is discarded. It is not needed any longer, and leaving it in place would use storage space indefinitely.
+
+Next, DASBAR applies the retention rule to each stack that was backed up successfully: only the configured number of daily, weekly, and monthly backups are kept, and older ones are removed. The rule can be overridden for an individual stack with a label. A stack whose backup failed is not cleaned up, so a failure never reduces the number of good backups available. A failure in one stack also does not prevent the others in the group from being backed up.
+
+### Interrupted Backups and Recovery
+
+Resuming the containers is guaranteed whenever DASBAR itself is able to act: if anything goes wrong while the containers are paused, they are resumed before the error is reported. The one situation this cannot cover is DASBAR being stopped outright, such as by a power loss or the process being forcibly ended, because nothing is left running to resume the containers.
+
+The journal exists for that case. Before pausing anything, DASBAR writes down which containers it is about to pause and the name of the snapshot it is about to create. It removes the record only when the backup has finished cleanly.
+
+```mermaid
+flowchart TD
+    A["Write the journal"] --> B["Pause, snapshot, resume,<br/>back up, clean up"]
+    B --> C["Remove the journal"]
+    B -.->|"DASBAR is stopped outright"| D["Journal remains"]
+    D --> E["Later backups of the affected<br/>stacks refuse to start"]
+    E --> F["Recovery resumes any paused containers<br/>and discards the unused snapshot"]
+    F --> G["Journal removed"]
+```
+
+While a leftover record exists, DASBAR will not start a new backup of any stack named in it, and a dry run reports this as something that would stop the backup. Recovery resumes the containers that are still paused, discards the snapshot if one was created, and removes the record only if every one of those steps succeeded, so an incomplete recovery can simply be run again.
+
+### Measuring the Pause
+
+The time that containers are paused is the one cost this approach imposes on running services, so DASBAR reports it after every backup, divided into three parts: pausing the containers, taking the snapshot, and resuming them. In testing, the total was typically well under one second. The snapshot step occasionally took longer, which is consistent with the storage being busy at that moment, since a snapshot must wait for pending writes to be committed. The report makes such variation visible instead of leaving it unnoticed.
+
 ### Limitation
 
 This process depends on a stack's storage being mounted as a ZFS dataset, which is generally industry best practice. **dasbar-test-subdir** is deliberately set up in violation of this, where its data lives inside a larger shared piece of storage, rather than occupying a dataset of its own.
@@ -160,3 +224,20 @@ graph TD
 ```
 
 Freezing the shared storage in the unsafe case would freeze that unrelated data too — and freezing only the subfolder isn't possible at all. Rather than take a backup that looks complete but can't actually be trusted, DASBAR refuses to proceed and explains exactly which stack and which piece of storage is the problem.
+
+## Listing Backups
+
+The list of existing backups is never stored by DASBAR itself. It is read from the backup destination each time it is requested, because a separate copy could drift from reality, for example after an old backup is removed by hand. For each backup, the list shows the stack, the time it was taken, the identifier of the group it belongs to, the number of folders it contains, and the name of the snapshot it was captured from. Backups from the same run share a group identifier, and the list can be narrowed to a single stack or a single group.
+
+## Host Requirements
+
+DASBAR is delivered as a container, but the work it does affects the host that runs it. For a backup to proceed, the container needs the following:
+
+- **Control of Docker.** Access to the host's Docker, in order to find the stacks and to pause and resume their containers.
+- **Access to the storage system.** Access to the host's ZFS devices, so that datasets can be examined and snapshots created and discarded.
+- **An elevated permission.** Creating snapshots and presenting them at a fixed location both require an administrative permission that containers do not receive by default. On hosts where Docker applies a default security profile that blocks this kind of operation even when the permission is granted, that profile must be relaxed for the DASBAR container only.
+- **A matching view of storage.** The storage must be visible inside the container at the same locations as on the host, because the snapshots are read from the storage's own location.
+- **A place for the journal.** The directory holding the journal must be kept outside the container, so that it survives the container being recreated. Otherwise, a record left by an interrupted backup could be lost along with the container.
+- **Access to the backup destination,** including its password.
+
+Keeping the backup destination on different storage from the data being backed up is strongly recommended. A destination on the same storage offers no protection if that storage fails.
