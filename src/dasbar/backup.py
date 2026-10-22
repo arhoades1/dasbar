@@ -47,6 +47,12 @@ class _Output:
     stderr: str = ""
 
 
+# restic records the machine's hostname and only compares a backup against an earlier
+# one from the same host. In a container the hostname changes whenever the container is
+# recreated, so a fixed name is passed instead.
+BACKUP_HOST = "dasbar"
+
+
 def stack_tag(stack: str) -> str:
     return f"stack:{stack}"
 
@@ -136,7 +142,7 @@ class Restic:
         """One restic snapshot of `paths`. An incomplete snapshot raises, carrying its ID."""
         if not paths:
             raise ValueError("nothing to back up")
-        args = ["backup", "--json"]
+        args = ["backup", "--json", "--host", BACKUP_HOST]
         for tag in tags:
             args += ["--tag", tag]
         out = self._run([*args, *paths])
@@ -180,6 +186,7 @@ class Restic:
             [
                 "forget", "--prune", "--json",
                 "--tag", stack_tag(stack),
+                "--host", BACKUP_HOST,
                 "--group-by", "host",
                 "--keep-daily", str(policy.keep_daily),
                 "--keep-weekly", str(policy.keep_weekly),

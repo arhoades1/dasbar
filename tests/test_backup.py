@@ -66,7 +66,7 @@ def test_backup_parses_summary_and_passes_tags_and_paths(tmp_path):
     assert result.snapshot_id == "abc123"
     assert (result.files_new, result.data_added, result.duration) == (3, 2048, 1.5)
     argv = calls()[0]["argv"]
-    assert argv[:2] == ["backup", "--json"]
+    assert argv[:4] == ["backup", "--json", "--host", "dasbar"]
     assert argv.count("--tag") == 2 and "stack:app" in argv and "group:g1" in argv
     assert argv[-2:] == ["/a/.zfs/snapshot/t", "/b/.zfs/snapshot/t"]
 
@@ -149,6 +149,7 @@ def test_forget_groups_by_host_only_and_prunes(tmp_path):
     assert "--prune" in argv
     assert argv[argv.index("--group-by") + 1] == "host"
     assert argv[argv.index("--tag") + 1] == "stack:app"
+    assert argv[argv.index("--host") + 1] == "dasbar"
     assert argv[argv.index("--keep-weekly") + 1] == "4"
 
 
