@@ -14,3 +14,12 @@ services:
     pid: host
     devices:
       - /dev/zfs
+    # Backups bind-mount each ZFS snapshot at a fixed path (/run/dasbar/...) so
+    # restic can recognise the previous backup; mounting needs this capability.
+    cap_add:
+      - SYS_ADMIN
+    # The container must also see the datasets' mountpoints at the same paths
+    # as the host (the snapshots are read from <mountpoint>/.zfs/snapshot/).
+    # Add a bind mount for your pool, for example:
+    #   volumes:
+    #     - /mnt:/mnt:rslave

@@ -6,7 +6,7 @@ Whole-stack Docker Compose backup and recovery. dasbar pauses a stack, takes an 
 
 Stacks that share a ZFS dataset, or that declare a dependency on each other, are backed up together as one coordinated group.
 
-**Status:** early development. Only `backup --dry-run`, `stacks`, `inspect`, and `config validate` are implemented; every other command is a stub that exits with "not implemented". See [architecture.md](docs/architecture.md) for the design and phase plan, and [cli-and-config.md](docs/cli-and-config.md) for the config schema and command flows.
+**Status:** early development. `backup` (implemented but not yet verified on a real ZFS host), `recover`, `stacks`, `inspect`, and `config validate` are implemented; every other command is a stub that exits with "not implemented". See [architecture.md](docs/architecture.md) for the design and phase plan, and [cli-and-config.md](docs/cli-and-config.md) for the config schema and command flows.
 
 ## Install
 

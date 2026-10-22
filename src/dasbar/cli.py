@@ -14,6 +14,7 @@ import docker
 import typer
 
 from dasbar import __version__
+from dasbar.backup import Restic, ResticError
 from dasbar.config import (
     DEFAULT_CONFIG_PATH,
     Config,
@@ -22,9 +23,12 @@ from dasbar.config import (
     load_config,
 )
 from dasbar.discovery import discover_all
+from dasbar.docker_ctl import UnpauseError
 from dasbar.groups import compute_group
 from dasbar.models import BackupGroup, StackDescriptor
 from dasbar.plan import DatasetResolution, build_plan, render_plan, resolve_datasets, volume_status
+from dasbar.recover import recover_one
+from dasbar.runner import BackupRefused, run_backup
 from dasbar.snapshot.zfs_backend import ZFSBackend
 from dasbar.state import JournalError, JournalStore
 
@@ -92,17 +96,31 @@ def backup(
     stack: str = typer.Argument(..., help="Name of the Compose stack to back up."),
     dry_run: bool = typer.Option(False, "--dry-run"),
     confirm_group_size: bool = typer.Option(False, "--confirm-group-size"),
+    init_repo: bool = typer.Option(
+        False, "--init-repo", help="Create the restic repository if it does not exist yet."
+    ),
 ) -> None:
     """Pause, snapshot, and back up a stack (and its coordinated group)."""
+    config = _load(ctx)
     if dry_run:
-        _dry_run_backup(_load(ctx), stack, confirm_group_size)
+        _dry_run_backup(config, stack, confirm_group_size)
         return
-    _not_implemented("backup", "Phase 8")
+    _real_backup(config, stack, confirm_group_size, init_repo)
 
 
-def _discover_or_exit(stack: str) -> dict[str, StackDescriptor]:
+def _connect():
     try:
-        stacks = discover_all(docker.from_env())
+        client = docker.from_env()
+        client.ping()
+        return client
+    except docker.errors.DockerException as exc:
+        typer.secho(f"Cannot talk to Docker: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+
+def _discover_or_exit(stack: str, client=None) -> dict[str, StackDescriptor]:
+    try:
+        stacks = discover_all(client or docker.from_env())
     except docker.errors.DockerException as exc:
         typer.secho(f"Cannot talk to Docker: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(code=1)
@@ -128,6 +146,86 @@ def _dry_run_backup(config: Config, stack: str, confirm_group_size: bool) -> Non
     plan = build_plan(stack, stacks, ZFSBackend(), config, confirm_group_size, orphans)
     typer.echo(render_plan(plan))
     if plan.blockers:
+        raise typer.Exit(code=1)
+
+
+def _real_backup(config: Config, stack: str, confirm_group_size: bool, init_repo: bool) -> None:
+    client = _connect()
+    stacks = _discover_or_exit(stack, client)
+    backend = ZFSBackend()
+    store = JournalStore()
+    try:
+        plan = build_plan(
+            stack, stacks, backend, config, confirm_group_size, store.orphans()
+        )
+        if plan.blockers:
+            typer.secho("Refusing to back up:", fg=typer.colors.RED, err=True)
+            for blocker in plan.blockers:
+                typer.secho(f"  x {blocker}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1)
+        outcome = run_backup(
+            plan,
+            client=client,
+            backend=backend,
+            restic=Restic(config.repo),
+            store=store,
+            config=config,
+            init_repo=init_repo,
+            log=typer.echo,
+        )
+    except BackupRefused as exc:
+        typer.secho(f"Refusing to back up: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+    except (JournalError, ResticError, UnpauseError) as exc:
+        typer.secho(f"Backup failed: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+    except Exception as exc:  # noqa: BLE001 - snapshot/pause failures, already cleaned up
+        typer.secho(f"Backup failed: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    for warning in outcome.warnings:
+        typer.secho(f"  ! {warning}", fg=typer.colors.YELLOW, err=True)
+    if not outcome.ok:
+        typer.secho(
+            f"{len(outcome.failures)} stack(s) failed: {', '.join(outcome.failures)}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    typer.echo(f"Done. Group {outcome.group_id}: {', '.join(outcome.results)}")
+
+
+@app.command()
+def recover(
+    dry_run: bool = typer.Option(False, "--dry-run", help="Only list what was left behind."),
+) -> None:
+    """Clean up after an interrupted backup: resume paused containers, drop its snapshot."""
+    store = JournalStore()
+    try:
+        journals = store.orphans()
+    except JournalError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+    if not journals:
+        typer.echo("Nothing to recover.")
+        return
+    for j in journals:
+        typer.echo(
+            f"run {j.run_id}: stacks {', '.join(j.stacks)}, phase {j.phase}, started {j.started_at}, "
+            f"{len(j.containers)} container(s), snapshot {j.snapshot_tag or 'none'}"
+        )
+    if dry_run:
+        return
+    client, backend, failed = _connect(), ZFSBackend(), False
+    for j in journals:
+        report = recover_one(j, store, client, backend, log=typer.echo)
+        if report.ok:
+            typer.echo(f"run {j.run_id}: recovered")
+        else:
+            failed = True
+            for error in report.errors:
+                typer.secho(f"run {j.run_id}: {error}", fg=typer.colors.RED, err=True)
+    if failed:
         raise typer.Exit(code=1)
 
 
@@ -277,15 +375,6 @@ def _render_inspect(
     if resolution.warnings:
         lines += ["", "Warnings:"] + [f"  ! {w}" for w in resolution.warnings]
     return "\n".join(lines)
-
-
-@app.command()
-def recover(
-    dry_run: bool = typer.Option(False, "--dry-run"),
-    yes: bool = typer.Option(False, "--yes"),
-) -> None:
-    """Unpause containers and clean up snapshots left by a killed run."""
-    _not_implemented("recover", "Phase 8")
 
 
 @config_app.command("validate")
