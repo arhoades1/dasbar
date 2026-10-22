@@ -181,3 +181,24 @@ def test_against_real_restic(tmp_path):
     assert len(r.snapshots("app")) == 2
     r.forget("app", RetentionPolicy(keep_daily=1, keep_weekly=0, keep_monthly=0))
     assert len(r.snapshots("app")) == 1
+
+
+def test_dump_returns_raw_bytes_and_reports_failures(tmp_path):
+    binary, calls = fake_restic(tmp_path, {"dump": (0, ['{"a": 1}'], "")})
+    out = Restic(repo(), binary=binary, environ={}).dump("abc", "/p/manifest.json")
+    assert out.strip() == b'{"a": 1}'
+    assert calls()[0]["argv"] == ["dump", "abc", "/p/manifest.json"]
+    binary, _ = fake_restic(tmp_path, {"dump": (1, [], "no such file")})
+    with pytest.raises(ResticError, match="no such file"):
+        Restic(repo(), binary=binary, environ={}).dump("abc", "/p")
+
+
+def test_describe_snapshot_reads_dasbar_tags():
+    from dasbar.backup import describe_snapshot
+
+    info = describe_snapshot(
+        {"id": "abcdef12", "time": "2026-10-22T19:10:55Z", "paths": ["/a", "/b"],
+         "tags": ["stack:app", "group:g1", "zfs:snap1"]}
+    )
+    assert (info.stack, info.group_id, info.zfs_tag, len(info.paths)) == ("app", "g1", "snap1", 2)
+    assert describe_snapshot({"id": "x", "tags": ["other"]}).stack is None

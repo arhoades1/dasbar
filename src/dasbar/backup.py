@@ -57,6 +57,34 @@ def stack_tag(stack: str) -> str:
     return f"stack:{stack}"
 
 
+@dataclass
+class BackupInfo:
+    """One restic snapshot as `dasbar list` shows it, read from its tags."""
+
+    snapshot_id: str
+    time: str
+    stack: str | None
+    group_id: str | None
+    zfs_tag: str | None
+    paths: list[str]
+
+
+def describe_snapshot(raw: Mapping[str, Any]) -> BackupInfo:
+    tags = raw.get("tags") or []
+
+    def tagged(prefix: str) -> str | None:
+        return next((t[len(prefix):] for t in tags if t.startswith(prefix)), None)
+
+    return BackupInfo(
+        snapshot_id=raw.get("id", ""),
+        time=raw.get("time", ""),
+        stack=tagged("stack:"),
+        group_id=tagged("group:"),
+        zfs_tag=tagged("zfs:"),
+        paths=list(raw.get("paths") or []),
+    )
+
+
 class Restic:
     def __init__(
         self,
@@ -124,6 +152,22 @@ class Restic:
         return ResticError(
             f"restic {what} failed (exit {out.returncode}): {detail}", out.returncode, snapshot_id
         )
+
+    def dump(self, snapshot_id: str, path: str) -> bytes:
+        """Raw contents of one file in a snapshot (not JSON, so it bypasses `_run`)."""
+        try:
+            result = subprocess.run(
+                [self.binary, "dump", snapshot_id, path],
+                env=self._env(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+            )
+        except FileNotFoundError as exc:
+            raise ResticError(f"restic binary not found: {self.binary}") from exc
+        if result.returncode != 0:
+            detail = result.stderr.decode(errors="replace").strip() or "no output"
+            raise ResticError(f"restic dump failed (exit {result.returncode}): {detail}", result.returncode)
+        return result.stdout
 
     def repo_exists(self) -> bool:
         out = self._run(["cat", "config", "--json"])

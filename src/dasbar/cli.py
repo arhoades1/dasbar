@@ -8,13 +8,14 @@ subcommand is a stub until its corresponding implementation phase
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 
 import docker
 import typer
 
 from dasbar import __version__
-from dasbar.backup import Restic, ResticError
+from dasbar.backup import Restic, ResticError, describe_snapshot
 from dasbar.config import (
     DEFAULT_CONFIG_PATH,
     Config,
@@ -265,12 +266,35 @@ def restore(
 
 @app.command(name="list")
 def list_backups(
+    ctx: typer.Context,
     stack: str = typer.Argument(None, help="Optional stack name filter."),
     json_output: bool = typer.Option(False, "--json"),
     group: str = typer.Option(None, "--group", help="Filter by group ID."),
 ) -> None:
     """List backups, queried live from restic."""
-    _not_implemented("list", "Phase 7")
+    config = _load(ctx)
+    try:
+        found = [describe_snapshot(raw) for raw in Restic(config.repo).snapshots(stack)]
+    except ResticError as exc:
+        typer.secho(f"Cannot list backups: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+    # Only backups made by dasbar carry a stack tag; anything else in the repo is not listed.
+    found = [b for b in found if b.stack and (group is None or b.group_id == group)]
+    found.sort(key=lambda b: b.time)
+
+    if json_output:
+        typer.echo(json.dumps([asdict(b) for b in found], indent=2))
+        return
+    if not found:
+        typer.echo("No backups found.")
+        return
+    width = max(len(b.stack) for b in found)
+    for b in found:
+        when = b.time[:19].replace("T", " ")
+        typer.echo(
+            f"{b.snapshot_id[:8]}  {when}  {b.stack:<{width}}  group {b.group_id or '-'}  "
+            f"{len(b.paths)} path(s)  zfs {b.zfs_tag or '-'}"
+        )
 
 
 @app.command()

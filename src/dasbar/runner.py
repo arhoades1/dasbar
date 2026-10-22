@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 from dasbar.backup import BackupResult, Restic, ResticError, stack_tag
 from dasbar.config import Config
+from dasbar.manifest import build_manifest, remove_manifest, write_manifest
 from dasbar.docker_ctl import PauseTiming, UnpauseError, paused_stack
 from dasbar.plan import BackupPlan
 from dasbar.snapshot import SnapshotBackend
@@ -103,17 +104,21 @@ def run_backup(
             continue
         log(f"{member}: backing up {len(sources)} dataset(s)")
         try:
+            manifest = build_manifest(member, plan, client, journal.run_id, staging_root)
+            sidecar = write_manifest(manifest, staging_root)
             with staged_snapshots(
                 member, sources, root=staging_root, run=stage_run or run_command
             ) as paths:
                 outcome.results[member] = restic.backup(
-                    paths,
+                    [*paths, str(sidecar)],
                     tags=[stack_tag(member), f"group:{journal.run_id}", f"zfs:{plan.tag}"],
                 )
-        except (ResticError, StagingError) as exc:
+        except Exception as exc:  # noqa: BLE001 - one stack's failure must not stop the others
             outcome.failures[member] = str(exc)
             log(f"{member}: FAILED: {exc}")
             continue
+        finally:
+            remove_manifest(member, staging_root)
         r = outcome.results[member]
         log(f"{member}: restic snapshot {r.snapshot_id} ({r.data_added} bytes added)")
 

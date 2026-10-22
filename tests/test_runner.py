@@ -59,6 +59,7 @@ class Backend(SnapshotBackend):
 class Box:
     def __init__(self, name, events, status):
         self.name, self.events, self.status = name, events, status
+        self.attrs = {"Image": "sha256:i", "Config": {"Image": "img:1", "Labels": {}}}
 
     def reload(self):
         pass
@@ -252,3 +253,50 @@ def test_staging_unmounts_what_it_mounted_when_a_later_mount_fails(tmp_path):
         with staged_snapshots("app", {"tank/a": "/a", "tank/b": "/b"}, root=tmp_path, run=run):
             pytest.fail("body must not run")
     assert [c[0] for c in calls].count("umount") == 1
+
+
+def test_manifest_travels_in_the_snapshot_and_describes_the_stack(tmp_path):
+    from dasbar.manifest import MANIFEST_NAME, build_manifest, parse_manifest
+
+    plan, kw, events, calls, mounts, store = world(tmp_path)
+    for name, box in kw["client"].boxes.items():
+        box.attrs = {
+            "Image": "sha256:img",
+            "Config": {
+                "Image": "nginx:1",
+                "Env": ["PW=secret"],
+                "Labels": {
+                    "com.docker.compose.project.config_files": "/srv/app/compose.yml",
+                    "com.docker.compose.project.working_dir": "/srv/app",
+                },
+            },
+        }
+    kw["client"].images = SimpleNamespace(
+        get=lambda i: SimpleNamespace(attrs={"RepoDigests": ["nginx@sha256:abc"]})
+    )
+    def read_file(path):
+        from dasbar.manifest import FileRecord
+
+        return FileRecord(path=path, readable=True, sha256="x", content=f"contents of {path}")
+
+    manifest = build_manifest(
+        "app", plan, kw["client"], "grp1", tmp_path / "run", read_file=read_file
+    )
+    assert manifest.group_id == "grp1" and manifest.group_members == ["app", "cache"]
+    assert manifest.zfs_snapshots == [f"tank/html@{plan.tag}"]
+    (vol,) = manifest.volumes
+    assert vol.source == "/d/html" and vol.staged_path == str(tmp_path / "run/app/tank--html")
+    (c,) = manifest.containers
+    assert c.image == "nginx:1" and c.repo_digests == ["nginx@sha256:abc"]
+    assert c.inspect["Config"]["Env"] == ["PW=secret"]
+    assert [f.path for f in manifest.compose_files] == ["/srv/app/compose.yml", "/srv/app/.env"]
+    assert manifest.compose_files[0].content == "contents of /srv/app/compose.yml"
+    assert parse_manifest(manifest.model_dump_json()) == manifest
+    with pytest.raises(ValueError, match="schema version"):
+        parse_manifest('{"schema_version": 99}')
+
+    # and the run itself hands restic the sidecar alongside the data
+    run_backup(plan, **kw)
+    backups = [c for c in calls() if c["argv"][0] == "backup"]
+    assert all(c["argv"][-1].endswith(MANIFEST_NAME) for c in backups)
+    assert not list((tmp_path / "run").rglob(MANIFEST_NAME))  # removed afterwards
