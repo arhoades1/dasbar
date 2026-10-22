@@ -57,6 +57,15 @@ class FakeZFS(SnapshotBackend):
                 best = mp
         return DatasetMatch(self.datasets[best], best, path == best) if best else None
 
+    def snapshot(self, datasets, tag):
+        raise AssertionError("a dry run must not snapshot")
+
+    def destroy(self, datasets, tag):
+        raise AssertionError("a dry run must not destroy")
+
+    def resolve_path(self, match, tag):
+        raise AssertionError("a dry run must not resolve snapshot paths")
+
 
 class NoZFS(SnapshotBackend):
     def is_available(self):
@@ -64,6 +73,15 @@ class NoZFS(SnapshotBackend):
 
     def find_dataset(self, path):
         raise AssertionError("must not be called when ZFS is unavailable")
+
+    def snapshot(self, datasets, tag):
+        raise AssertionError("a dry run must not snapshot")
+
+    def destroy(self, datasets, tag):
+        raise AssertionError("a dry run must not destroy")
+
+    def resolve_path(self, match, tag):
+        raise AssertionError("a dry run must not resolve snapshot paths")
 
 
 def test_shared_path_and_declared_dependency_form_one_group():
@@ -345,3 +363,15 @@ def test_dependency_loop_is_a_blocker_not_a_crash():
     assert plan.ordering is None
     assert any("dependency loop between stacks: a -> b -> a" in b for b in plan.blockers)
     assert "Pause order" not in render_plan(plan)
+
+
+def test_orphaned_journal_on_a_group_member_blocks_the_plan():
+    from dasbar.state import Journal
+
+    client = FakeClient([container("app-web-1", "app", "web", ["/d/html"])])
+    stacks = discover_all(client)
+    orphan = Journal(run_id="abc", target="app", stacks=["app"], containers=["app-web-1"])
+    unrelated = Journal(run_id="def", target="x", stacks=["x"], containers=[])
+    plan = build_plan("app", stacks, NoZFS(), cfg(), orphans=[orphan, unrelated])
+    assert any("run abc" in b and "dasbar recover" in b for b in plan.blockers)
+    assert not any("run def" in b for b in plan.blockers)

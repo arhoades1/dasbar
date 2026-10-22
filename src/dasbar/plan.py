@@ -17,6 +17,7 @@ from dasbar.graph import (
 from dasbar.groups import compute_group
 from dasbar.models import BackupGroup, StackDescriptor, VolumeMount
 from dasbar.snapshot import DatasetMatch, SnapshotBackend
+from dasbar.state import Journal
 
 
 @dataclass
@@ -110,6 +111,7 @@ def build_plan(
     backend: SnapshotBackend,
     config: Config,
     confirm_group_size: bool = False,
+    orphans: list[Journal] | None = None,
 ) -> BackupPlan:
     resolution = resolve_datasets(stacks, backend)
     zfs_checked, matches, warnings = (
@@ -127,6 +129,12 @@ def build_plan(
         if not stacks[m].enabled:
             blockers.append(
                 f'{m} is not enabled (add the label dasbar.enable: "true" to one of its services)'
+            )
+    for j in orphans or []:
+        if set(j.stacks) & set(group.members):
+            blockers.append(
+                f"an earlier operation (run {j.run_id}, phase {j.phase}) did not finish on "
+                f"{', '.join(j.stacks)}; run `dasbar recover` first"
             )
     ordering: Ordering | None = None
     try:

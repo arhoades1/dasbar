@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from collections.abc import Sequence
 
 from dasbar.snapshot import DatasetMatch, SnapshotBackend
 
@@ -37,3 +38,32 @@ class ZFSBackend(SnapshotBackend):
         if best is None:
             return None
         return DatasetMatch(name=best[0], mountpoint=best[1], exact=path == best[1])
+
+    def snapshot(self, datasets: Sequence[str], tag: str) -> None:
+        if not datasets:
+            raise ValueError("no datasets to snapshot")
+        # One invocation is one ZFS transaction group: every dataset is captured at the same instant.
+        subprocess.run(
+            ["zfs", "snapshot", *(f"{d}@{tag}" for d in datasets)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    def destroy(self, datasets: Sequence[str], tag: str) -> list[str]:
+        existing = subprocess.run(
+            ["zfs", "list", "-H", "-o", "name", "-t", "snapshot"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+        removed: list[str] = []
+        for dataset in datasets:
+            ref = f"{dataset}@{tag}"
+            if ref in existing:
+                subprocess.run(["zfs", "destroy", ref], capture_output=True, text=True, check=True)
+                removed.append(dataset)
+        return removed
+
+    def resolve_path(self, match: DatasetMatch, tag: str) -> str:
+        return f"{match.mountpoint.rstrip('/')}/.zfs/snapshot/{tag}"

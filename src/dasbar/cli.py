@@ -26,6 +26,7 @@ from dasbar.groups import compute_group
 from dasbar.models import BackupGroup, StackDescriptor
 from dasbar.plan import DatasetResolution, build_plan, render_plan, resolve_datasets, volume_status
 from dasbar.snapshot.zfs_backend import ZFSBackend
+from dasbar.state import JournalError, JournalStore
 
 app = typer.Typer(
     name="dasbar",
@@ -119,7 +120,12 @@ def _discover_or_exit(stack: str) -> dict[str, StackDescriptor]:
 
 def _dry_run_backup(config: Config, stack: str, confirm_group_size: bool) -> None:
     stacks = _discover_or_exit(stack)
-    plan = build_plan(stack, stacks, ZFSBackend(), config, confirm_group_size)
+    try:
+        orphans = JournalStore().orphans()
+    except JournalError as exc:
+        typer.secho(str(exc), fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+    plan = build_plan(stack, stacks, ZFSBackend(), config, confirm_group_size, orphans)
     typer.echo(render_plan(plan))
     if plan.blockers:
         raise typer.Exit(code=1)
