@@ -28,6 +28,10 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
     && apt-get install -y --no-install-recommends zfsutils-linux \
     && rm -rf /var/lib/apt/lists/*
 
+# restic is a static binary; take it from the official image rather than Debian's
+# older packaged release (the exit codes dasbar relies on need 0.17 or newer).
+COPY --from=restic/restic:0.17.3 /usr/bin/restic /usr/local/bin/restic
+
 COPY --from=builder /install /usr/local
 
 ENTRYPOINT ["dasbar"]
