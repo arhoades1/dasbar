@@ -19,6 +19,9 @@ services:
     # backups bind-mount each snapshot at a fixed path, which needs it too.
     cap_add:
       - SYS_ADMIN
+    # Docker's default AppArmor profile denies mount() even with SYS_ADMIN.
+    security_opt:
+      - apparmor:unconfined
     restart: unless-stopped
     # Replaces the image's `dasbar` entrypoint so the container stays up; init
     # lets `sleep` (PID 1) respond to stop signals instead of a 10s kill delay.

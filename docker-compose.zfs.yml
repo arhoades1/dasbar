@@ -18,6 +18,9 @@ services:
     # restic can recognise the previous backup; mounting needs this capability.
     cap_add:
       - SYS_ADMIN
+    # Docker's default AppArmor profile denies mount() even with SYS_ADMIN.
+    security_opt:
+      - apparmor:unconfined
     # The container must also see the datasets' mountpoints at the same paths
     # as the host (the snapshots are read from <mountpoint>/.zfs/snapshot/).
     # Add a bind mount for your pool, for example:
