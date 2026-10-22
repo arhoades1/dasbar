@@ -10,6 +10,19 @@ from dasbar.snapshot import DatasetMatch, SnapshotBackend
 _NO_MOUNTPOINT = {"none", "legacy", "-"}
 
 
+class ZFSError(Exception):
+    pass
+
+
+def _zfs(args: list[str]) -> str:
+    """Run `zfs`; a failure carries zfs's own message, which CalledProcessError drops."""
+    result = subprocess.run(["zfs", *args], capture_output=True, text=True)
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or "no output"
+        raise ZFSError(f"zfs {' '.join(args)} failed (exit {result.returncode}): {detail}")
+    return result.stdout
+
+
 class ZFSBackend(SnapshotBackend):
     def __init__(self) -> None:
         self._datasets: list[tuple[str, str]] | None = None
@@ -19,12 +32,7 @@ class ZFSBackend(SnapshotBackend):
 
     def _load(self) -> list[tuple[str, str]]:
         if self._datasets is None:
-            out = subprocess.run(
-                ["zfs", "list", "-H", "-o", "name,mountpoint", "-t", "filesystem"],
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout
+            out = _zfs(["list", "-H", "-o", "name,mountpoint", "-t", "filesystem"])
             rows = (line.split("\t") for line in out.splitlines() if line)
             self._datasets = [(n, mp) for n, mp in rows if mp not in _NO_MOUNTPOINT]
         return self._datasets
@@ -43,25 +51,15 @@ class ZFSBackend(SnapshotBackend):
         if not datasets:
             raise ValueError("no datasets to snapshot")
         # One invocation is one ZFS transaction group: every dataset is captured at the same instant.
-        subprocess.run(
-            ["zfs", "snapshot", *(f"{d}@{tag}" for d in datasets)],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
+        _zfs(["snapshot", *(f"{d}@{tag}" for d in datasets)])
 
     def destroy(self, datasets: Sequence[str], tag: str) -> list[str]:
-        existing = subprocess.run(
-            ["zfs", "list", "-H", "-o", "name", "-t", "snapshot"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.split()
+        existing = _zfs(["list", "-H", "-o", "name", "-t", "snapshot"]).split()
         removed: list[str] = []
         for dataset in datasets:
             ref = f"{dataset}@{tag}"
             if ref in existing:
-                subprocess.run(["zfs", "destroy", ref], capture_output=True, text=True, check=True)
+                _zfs(["destroy", ref])
                 removed.append(dataset)
         return removed
 

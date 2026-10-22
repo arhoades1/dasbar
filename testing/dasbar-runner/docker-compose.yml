@@ -15,6 +15,10 @@ services:
     pid: host
     devices:
       - /dev/zfs
+    # ZFS refuses to create or destroy snapshots without CAP_SYS_ADMIN, and
+    # backups bind-mount each snapshot at a fixed path, which needs it too.
+    cap_add:
+      - SYS_ADMIN
     restart: unless-stopped
     # Replaces the image's `dasbar` entrypoint so the container stays up; init
     # lets `sleep` (PID 1) respond to stop signals instead of a 10s kill delay.
