@@ -14,7 +14,6 @@ password_file = "/etc/dasbar/restic-password"
 
 [snapshot]
 tag_prefix = "dasbar"                        # env: DASBAR_SNAPSHOT_TAG_PREFIX
-restore_dataset_root = "pool/dasbar-restore" # env: DASBAR_RESTORE_DATASET_ROOT
 
 [images]
 archive_by_default = true                    # env: DASBAR_IMAGES_ARCHIVE_BY_DEFAULT

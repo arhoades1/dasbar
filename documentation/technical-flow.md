@@ -28,7 +28,7 @@ A few technical words, tools, and concepts come up throughout this document. The
 
 ## Usage
 
-DASBAR is organized around a handful of distinct operations. What follows describes each one in terms of what it does, not how it's invoked; several are still being built and are marked as such.
+DASBAR is organized around a handful of distinct operations. What follows describes each one in terms of what it does, not how it's invoked.
 
 - **List stacks** — `dasbar stacks`. Shows every stack DASBAR can currently see on the host, and whether each one has opted in to being backed up.
 
@@ -39,8 +39,6 @@ DASBAR is organized around a handful of distinct operations. What follows descri
 - **Backup** — `dasbar backup <stack>`. Pauses the stack — and anything grouped with it — takes the snapshot, resumes immediately, and sends the frozen copy off to the backup destination. The flag `--dry-run` shows which other stacks would be swept in, the order everything would be paused and resumed, which parts of their storage are actually safe to snapshot, and anything that would stop it from proceeding — all without actually modifying anything.
 
 - **List backups** — `dasbar list [stack]`. Shows what backups exist, optionally for a single stack, read directly from the backup destination.
-
-- **Verify** — `dasbar verify <stack>`. Checks that a backup is intact, and optionally go a step further by actually restoring it into a scratch area to confirm the stack comes back up.
 
 - **Restore** — `dasbar restore <stack>`. Brings a stack — and anything that was backed up together with it — back from a previous backup.
 
@@ -54,7 +52,6 @@ DASBAR is organized around a handful of distinct operations. What follows descri
 - [x] Run a backup dry-run (`dasbar backup <stack> --dry-run`)
 - [x] Run a backup (`dasbar backup <stack>`)
 - [x] List backups (`dasbar list [stack]`)
-- [ ] Verify (`dasbar verify <stack>`)
 - [x] Restore (`dasbar restore <stack>`)
 - [x] Recover (`dasbar recover`)
 

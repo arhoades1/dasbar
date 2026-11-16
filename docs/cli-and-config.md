@@ -17,7 +17,6 @@ There are two kinds of settings, kept in different places:
 | `RESTIC_PASSWORD_FILE` | `repo.password_file` | | Path to the repo password file |
 | `RESTIC_PASSWORD_COMMAND` | `repo.password_command` | | Command that prints the password. Exactly one of file/command is required |
 | `DASBAR_SNAPSHOT_TAG_PREFIX` | `snapshot.tag_prefix` | `dasbar` | zfs tag: `<dataset>@dasbar-<stack>-<timestamp>`; a restore's safety snapshot is `<dataset>@dasbar-pre-restore-<stack>-<timestamp>` |
-| `DASBAR_RESTORE_DATASET_ROOT` | `snapshot.restore_dataset_root` | unset | Reserved for `verify --deep`'s scratch restore; `restore` itself restores in place and does not use it |
 | `DASBAR_IMAGES_ARCHIVE_BY_DEFAULT` | `images.archive_by_default` | `true` | `docker save` into the backup, not just a digest pin |
 | `DASBAR_IMAGES_ARCHIVE_SIZE_LIMIT_MB` | `images.archive_size_limit_mb` | `2048` | Above this, fall back to digest-pull unless overridden |
 | `DASBAR_RETENTION_KEEP_DAILY` / `_WEEKLY` / `_MONTHLY` | `retention.keep_daily` / `keep_weekly` / `keep_monthly` | `7` / `4` / `6` | Default retention for every stack |
@@ -80,7 +79,6 @@ Global flags on every command: `--config PATH` (optional; default `/etc/dasbar/c
 | `dasbar backup <stack>` | stack name | `--dry-run`, `--confirm-group-size`, `--init-repo` | Resolves the stack's BackupGroup, pauses+snapshots it atomically, backs up each member via restic, prunes | config, discovery, groups, docker_ctl, state, snapshot/zfs_backend, backup, manifest, retention |
 | `dasbar restore <stack>` | stack name | `--snapshot ID` \| `--latest` (default) \| `--at TIMESTAMP`, `--dry-run`, `--yes`, `--timeout SECONDS` | Restores a stack in place — and its whole group, if the chosen backup was a group backup — after a safety snapshot of the current data | config, backup, manifest, discovery, snapshot/zfs_backend, docker_ctl, state, restore |
 | `dasbar list [stack]` | optional stack filter | `--json`, `--group GROUP_ID` | Lists backups, queried live from restic (tags + manifest sidecars) — never a local index | config, backup |
-| `dasbar verify <stack>` | stack name | `--snapshot ID`, `--deep` | `restic check` + manifest schema validation; `--deep` adds a scratch restore-and-boot | config, backup, manifest, restore |
 | `dasbar inspect <stack>` | stack name | `--json` | Read-only: shows the resolved StackDescriptor, dataset mapping, and computed BackupGroup — no pause, no snapshot | discovery, groups, snapshot/zfs_backend |
 | `dasbar recover` | none | `--dry-run` | Finds orphaned journal entries. For a backup: unpauses the containers they name and destroys orphaned snapshots. For a restore: rolls a half-finished restore back to its safety snapshot, then starts the containers it stopped | state, docker_ctl, snapshot/zfs_backend |
 | `dasbar stacks` | none | — | Read-only: lists every Compose stack on the host, whether it is enabled (`dasbar.enable`), and its declared dependencies and label problems | discovery |

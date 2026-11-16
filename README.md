@@ -6,7 +6,7 @@ Whole-stack Docker Compose backup and recovery. dasbar pauses a stack, takes an 
 
 Stacks that share a ZFS dataset, or that declare a dependency on each other, are backed up together as one coordinated group.
 
-**Status:** early development. `backup`, `restore`, `list`, `recover`, `stacks`, `inspect`, and `config validate` are implemented; `verify` is a stub that exits with "not implemented". `backup` and `restore` have not yet been verified on a real ZFS host. See [architecture.md](docs/architecture.md) for the design and phase plan, and [cli-and-config.md](docs/cli-and-config.md) for the config schema and command flows.
+**Status:** early development. Every command below is implemented. `backup` and `restore` have not yet been verified on a real ZFS host. See [architecture.md](docs/architecture.md) for the design and phase plan, and [cli-and-config.md](docs/cli-and-config.md) for the config schema and command flows.
 
 ## Install
 
@@ -54,7 +54,6 @@ Global flags on every command: `--config PATH` (optional config file; default `/
 | `dasbar backup <stack>` | implemented | Pauses the stack's group, snapshots atomically, backs up each member with restic, prunes; `--init-repo` creates the restic repository on first use |
 | `dasbar restore <stack>` | implemented | Restores a stack in place (and its whole group, if it was a group backup), after a safety snapshot of the current data |
 | `dasbar list [stack]` | implemented | Lists backups, queried live from restic; `--group ID` and `--json` narrow and format the output |
-| `dasbar verify <stack>` | stub | Checks repo integrity and manifests; `--deep` does a scratch restore and boot |
 | `dasbar inspect <stack>` | implemented | Read-only view of the resolved stack, dataset mapping and backup group |
 | `dasbar recover` | implemented | Cleans up after a killed run: unpauses containers and drops the snapshot of a backup, or rolls back and restarts the stacks of a restore; `--dry-run` only lists them |
 | `dasbar stacks` | implemented | Lists the Compose stacks on this host and whether each is enabled for backup (`dasbar.enable`) |

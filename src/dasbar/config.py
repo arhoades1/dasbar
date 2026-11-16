@@ -24,7 +24,6 @@ ENV_VARS: dict[str, str] = {
     "repo.password_file": "RESTIC_PASSWORD_FILE",
     "repo.password_command": "RESTIC_PASSWORD_COMMAND",
     "snapshot.tag_prefix": "DASBAR_SNAPSHOT_TAG_PREFIX",
-    "snapshot.restore_dataset_root": "DASBAR_RESTORE_DATASET_ROOT",
     "images.archive_by_default": "DASBAR_IMAGES_ARCHIVE_BY_DEFAULT",
     "images.archive_size_limit_mb": "DASBAR_IMAGES_ARCHIVE_SIZE_LIMIT_MB",
     "retention.keep_daily": "DASBAR_RETENTION_KEEP_DAILY",
@@ -63,7 +62,6 @@ class RepoConfig(_Strict):
 
 class SnapshotConfig(_Strict):
     tag_prefix: str = "dasbar"
-    restore_dataset_root: str | None = None
 
 
 class ImagesConfig(_Strict):

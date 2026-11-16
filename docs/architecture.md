@@ -129,7 +129,7 @@ toolname/
   pyproject.toml
   Dockerfile
   src/toolname/
-    cli.py              # Typer app: backup, restore, list, verify, inspect, stacks, recover,
+    cli.py              # Typer app: backup, restore, list, inspect, stacks, recover,
                           # config validate — see cli-and-config.md for the full reference
     config.py            # Global settings (Pydantic): environment variables over an optional
                           # /etc/dasbar/config.toml — repo location, default retention,
@@ -219,7 +219,7 @@ Build bottom-up: shared contracts and models first, then leaf modules you can un
 
 **Phase 8 — CLI: backup command end-to-end**
 - Wire discovery → group resolution (Phase 5) → `paused_stack()` over the whole group (pause → one atomic snapshot across every group dataset → unpause) → restic backup per group member from its own snapshot subpath → manifest write per member → retention/pruning into the `backup` Typer subcommand
-- Retention: once *every* group member's restic backup has completed, prune the shared ZFS snapshot; separately, run `restic forget --prune` per stack per its own policy. Do this every run, not as an afterthought — otherwise the pool fills silently during Phase 10's repeated-run evaluation.
+- Retention: once *every* group member's restic backup has completed, prune the shared ZFS snapshot; separately, run `restic forget --prune` per stack per its own policy. Do this every run, not as an afterthought — otherwise the pool fills silently during Phase 11's repeated-run evaluation.
 - Add the `recover` subcommand here too: reads any journal `state.py` finds at startup, unpauses the containers it names, destroys the orphaned ZFS snapshot, and clears the journal entry
 - This is your first real milestone demo: run it against a live stack, confirm a restorable snapshot exists, run it against a grouped pair and confirm both manifests share a `group_id`, confirm old snapshots actually get pruned on the next run, and confirm `dasbar recover` cleans up after a simulated killed process
 
@@ -229,9 +229,8 @@ Build bottom-up: shared contracts and models first, then leaf modules you can un
 - Note the limitation up front rather than discovering it mid-debug: plain `depends_on` orders container *start*, not readiness. If your representative stacks don't declare `condition: service_healthy` healthchecks, a DB-dependent app may start before the DB is ready to accept connections. Either require/add healthchecks on your test stacks, or have restore poll for basic readiness (e.g., port open) before considering bring-up complete.
 - Test against deliberately broken stacks (corrupt a volume, remove a stack) and against a full group restore, to validate real recovery, not just "the command exits 0"
 
-**Phase 10 — Verify command**
-- `verify`: `restic check` against the repo, manifest schema validation, and (optional deeper check) a scratch restore into a throwaway dataset to confirm the stack actually comes up
-- This was listed in `cli.py`'s subcommands from the start — give it an explicit phase so it doesn't stay a stub
+**Phase 10 — Dropped**
+- A separate `verify` command was planned here and has been dropped. `restore --dry-run` already validates a backup's manifests and group, and `restic check` covers the repository itself.
 
 **Phase 11 — Evaluation harness**
 - Script to run backup/restore repeatedly under idle vs. active-write-load conditions, logging pause duration, snapshot time, restore success/integrity, and pruning correctness per run — include at least one grouped-stack scenario so group pause overhead shows up in the numbers

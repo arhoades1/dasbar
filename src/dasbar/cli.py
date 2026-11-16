@@ -1,8 +1,6 @@
 """Typer entrypoint for dasbar.
 
-Command surface mirrors the reference table in docs/cli-and-config.md. A
-subcommand whose implementation phase (see docs/architecture.md,
-"Implementation order") has not landed yet exits with "not implemented".
+Command surface mirrors the reference table in docs/cli-and-config.md.
 """
 
 from __future__ import annotations
@@ -53,14 +51,6 @@ app = typer.Typer(
 
 config_app = typer.Typer(help="Configuration-related commands.")
 app.add_typer(config_app, name="config")
-
-
-def _not_implemented(command: str, phase: str) -> None:
-    typer.secho(
-        f"'{command}' is not implemented yet (see docs/architecture.md, {phase}).",
-        fg=typer.colors.YELLOW,
-    )
-    raise typer.Exit(code=1)
 
 
 def _load(ctx: typer.Context) -> Config:
@@ -383,16 +373,6 @@ def list_backups(
             f"{b.snapshot_id[:8]}  {when}  {b.stack:<{width}}  group {b.group_id or '-'}  "
             f"{len(b.paths)} path(s)  zfs {b.zfs_tag or '-'}"
         )
-
-
-@app.command()
-def verify(
-    stack: str = typer.Argument(..., help="Name of the stack to verify."),
-    snapshot: str = typer.Option(None, "--snapshot"),
-    deep: bool = typer.Option(False, "--deep", help="Also do a scratch restore-and-boot."),
-) -> None:
-    """Check repo integrity and manifest validity for a stack's backups."""
-    _not_implemented("verify", "Phase 10")
 
 
 @app.command()
