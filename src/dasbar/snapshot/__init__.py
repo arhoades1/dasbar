@@ -29,5 +29,9 @@ class SnapshotBackend(ABC):
         """Destroy `tag` on each dataset that has it; returns the datasets it was removed from."""
 
     @abstractmethod
+    def rollback(self, datasets: Sequence[str], tag: str) -> None:
+        """Return each dataset to its `tag` snapshot, discarding every change made since."""
+
+    @abstractmethod
     def resolve_path(self, match: DatasetMatch, tag: str) -> str:
         """Read-only path of the snapshot's contents; needs no mount or clone step."""

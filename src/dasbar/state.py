@@ -26,6 +26,14 @@ PHASE_PAUSING = "pausing"      # containers may be paused
 PHASE_SNAPSHOTTED = "snapshotted"  # the ZFS snapshot exists (containers may still be paused)
 PHASE_UNPAUSED = "unpaused"    # every container resumed; the snapshot may still exist
 
+# A restore stops containers instead of pausing them, and its snapshot is a safety
+# copy of the data it is about to overwrite, so it moves through its own phases.
+OPERATION_BACKUP = "backup"
+OPERATION_RESTORE = "restore"
+PHASE_STOPPING = "stopping"    # containers may be stopped; no data changed yet
+PHASE_RESTORING = "restoring"  # the safety snapshot exists; datasets may be partly restored
+PHASE_RESTORED = "restored"    # every dataset restored; containers may still be stopped
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -33,9 +41,10 @@ def _now() -> str:
 
 class Journal(BaseModel):
     run_id: str
+    operation: str = OPERATION_BACKUP
     target: str
     stacks: list[str]
-    containers: list[str]  # every container this run may pause
+    containers: list[str]  # every container this run may pause (backup) or stop (restore)
     datasets: list[str] = Field(default_factory=list)
     snapshot_tag: str | None = None
     phase: str = PHASE_STARTED
@@ -74,9 +83,11 @@ class JournalStore:
         stacks: Collection[str],
         containers: Collection[str],
         datasets: Collection[str] = (),
+        operation: str = OPERATION_BACKUP,
     ) -> Journal:
         journal = Journal(
             run_id=uuid.uuid4().hex[:12],
+            operation=operation,
             target=target,
             stacks=sorted(stacks),
             containers=sorted(containers),

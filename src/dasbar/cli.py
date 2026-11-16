@@ -1,13 +1,14 @@
 """Typer entrypoint for dasbar.
 
-Command surface mirrors the reference table in docs/cli-and-config.md. Each
-subcommand is a stub until its corresponding implementation phase
-(see docs/architecture.md, "Implementation order") lands.
+Command surface mirrors the reference table in docs/cli-and-config.md. A
+subcommand whose implementation phase (see docs/architecture.md,
+"Implementation order") has not landed yet exits with "not implemented".
 """
 
 from __future__ import annotations
 
 import json
+import sys
 from dataclasses import asdict
 from pathlib import Path
 
@@ -29,6 +30,17 @@ from dasbar.groups import compute_group
 from dasbar.models import BackupGroup, StackDescriptor
 from dasbar.plan import DatasetResolution, build_plan, render_plan, resolve_datasets, volume_status
 from dasbar.recover import recover_one
+from dasbar.restore import (
+    MOUNTINFO,
+    RestoreFailed,
+    RestoreRefused,
+    build_restore_plan,
+    live_containers,
+    parse_time,
+    render_restore_plan,
+    resolve_backups,
+    run_restore,
+)
 from dasbar.runner import BackupRefused, run_backup
 from dasbar.snapshot.zfs_backend import ZFSBackend
 from dasbar.state import JournalError, JournalStore
@@ -212,7 +224,8 @@ def recover(
         return
     for j in journals:
         typer.echo(
-            f"run {j.run_id}: stacks {', '.join(j.stacks)}, phase {j.phase}, started {j.started_at}, "
+            f"run {j.run_id} ({j.operation}): stacks {', '.join(j.stacks)}, phase {j.phase}, "
+            f"started {j.started_at}, "
             f"{len(j.containers)} container(s), snapshot {j.snapshot_tag or 'none'}"
         )
     if dry_run:
@@ -222,6 +235,11 @@ def recover(
         report = recover_one(j, store, client, backend, log=typer.echo)
         if report.ok:
             typer.echo(f"run {j.run_id}: recovered")
+            if report.kept_snapshot:
+                typer.echo(
+                    f"  the restore had completed; its safety snapshot {report.kept_snapshot} "
+                    "was kept and can be destroyed once you are happy with the result"
+                )
         else:
             failed = True
             for error in report.errors:
@@ -253,15 +271,85 @@ def stacks() -> None:
 
 @app.command()
 def restore(
+    ctx: typer.Context,
     stack: str = typer.Argument(..., help="Name of the Compose stack to restore."),
-    snapshot: str = typer.Option(None, "--snapshot", help="Restic snapshot ID."),
-    latest: bool = typer.Option(True, "--latest"),
-    at: str = typer.Option(None, "--at", help="Restore as of this timestamp."),
+    snapshot: str = typer.Option(None, "--snapshot", help="Restic snapshot ID (or a unique prefix)."),
+    latest: bool = typer.Option(True, "--latest", help="Restore the newest backup (the default)."),
+    at: str = typer.Option(
+        None, "--at", help="Restore the newest backup at or before this time (ISO 8601; UTC if no offset)."
+    ),
     dry_run: bool = typer.Option(False, "--dry-run"),
-    yes: bool = typer.Option(False, "--yes"),
+    yes: bool = typer.Option(False, "--yes", help="Do not ask for confirmation."),
+    timeout: int = typer.Option(
+        300, "--timeout", help="Seconds to wait for each container to run (and be healthy)."
+    ),
 ) -> None:
-    """Restore a stack (and its group, if applicable) from a backup."""
-    _not_implemented("restore", "Phase 9")
+    """Restore a stack (and its group, if applicable) from a backup, in place."""
+    config = _load(ctx)
+    if snapshot and at:
+        typer.secho("--snapshot and --at cannot be combined", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+    try:
+        at_time = parse_time(at) if at else None
+    except ValueError:
+        typer.secho(f"--at: not an ISO 8601 date or time: {at!r}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    restic = Restic(config.repo)
+    try:
+        members, problems = resolve_backups(restic, stack, snapshot, at_time)
+    except (RestoreRefused, ResticError, ValueError) as exc:
+        typer.secho(f"Cannot restore: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    client = _connect()
+    backend, store = ZFSBackend(), JournalStore()
+    try:
+        discovered = discover_all(client)
+        live = live_containers(client)
+        orphans = store.orphans()
+        mountinfo = MOUNTINFO.read_text()
+    except (docker.errors.DockerException, JournalError, OSError) as exc:
+        typer.secho(f"Cannot restore: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+    plan = build_restore_plan(
+        stack, members, problems, discovered, live, backend, config, orphans, mountinfo
+    )
+    typer.echo(render_restore_plan(plan, dry_run, timeout))
+    if plan.blockers:
+        raise typer.Exit(code=1)
+    if dry_run:
+        return
+    if not yes:
+        if not sys.stdin.isatty():
+            typer.secho("Not a terminal: rerun with --yes to confirm.", fg=typer.colors.RED, err=True)
+            raise typer.Exit(code=1)
+        if not typer.confirm(
+            f"\nOverwrite {len(plan.datasets)} dataset(s) of {', '.join(plan.member_names)}?"
+        ):
+            raise typer.Exit(code=1)
+
+    try:
+        outcome = run_restore(
+            plan, client=client, backend=backend, restic=restic, store=store,
+            timeout=timeout, log=typer.echo,
+        )
+    except (RestoreRefused, RestoreFailed, JournalError) as exc:
+        typer.secho(f"Restore failed: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(code=1)
+
+    refs = [f"{d}@{outcome.safety_tag}" for d in outcome.datasets]
+    typer.echo(f"Restored {', '.join(plan.member_names)}.")
+    typer.echo("To undo the restore, stop the stacks, then run:")
+    typer.echo("\n".join(f"  zfs rollback {ref}" for ref in refs))
+    typer.echo("The safety snapshot holds the data that was replaced; once it is not needed:")
+    typer.echo("\n".join(f"  zfs destroy {ref}" for ref in refs))
+    for name, error in outcome.start_failures.items():
+        typer.secho(f"  x {name} did not start: {error}", fg=typer.colors.RED, err=True)
+    for name in outcome.not_started:
+        typer.secho(f"  x {name} was not started: a dependency failed", fg=typer.colors.RED, err=True)
+    if not outcome.ok:
+        raise typer.Exit(code=1)
 
 
 @app.command(name="list")

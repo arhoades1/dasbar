@@ -178,3 +178,83 @@ def paused_stack(
             raise UnpauseError(failures)
         else:
             store.update(journal, phase=PHASE_UNPAUSED)
+
+
+class ContainerNotReady(Exception):
+    pass
+
+
+def stop_in_order(
+    client,
+    ordering: Ordering,
+    stacks: Mapping[str, StackDescriptor],
+    stop_timeout: int = 10,
+) -> tuple[list[str], dict[str, Exception]]:
+    """Stop every running container, dependents first. Returns (stopped, failures).
+
+    Unlike a pause, a stop lets each container shut down cleanly, so it is
+    attempted for every container even after one fails.
+    """
+    stopped: list[str] = []
+    failures: dict[str, Exception] = {}
+
+    def stop_one(name: str) -> None:
+        client.containers.get(name).stop(timeout=stop_timeout)
+        stopped.append(name)
+
+    for step in ordering.pause_steps():
+        _run_step(step, stacks, stop_one, failures, stop_on_error=False)
+    return stopped, failures
+
+
+def wait_until_ready(
+    container,
+    timeout: float,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Wait until the container is running and, if it has a healthcheck, healthy."""
+    deadline = clock() + timeout
+    while True:
+        container.reload()
+        state = container.attrs.get("State") or {}
+        health = (state.get("Health") or {}).get("Status")
+        if container.status in ("exited", "dead"):
+            raise ContainerNotReady(f"exited with code {state.get('ExitCode', '?')}")
+        if container.status == "running" and health in (None, "healthy"):
+            return
+        if health == "unhealthy":
+            raise ContainerNotReady("healthcheck reports unhealthy")
+        if clock() >= deadline:
+            what = f"health {health}" if health else f"status {container.status}"
+            raise ContainerNotReady(f"not ready after {timeout:.0f}s ({what})")
+        sleep(1.0)
+
+
+def start_in_order(
+    client,
+    ordering: Ordering,
+    stacks: Mapping[str, StackDescriptor],
+    timeout: float = 300,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> tuple[list[str], dict[str, Exception]]:
+    """Start the containers marked running in `stacks`, dependencies first.
+
+    Each service layer waits until its containers are ready before the next one
+    starts. Inside a stack, a layer that fails stops that stack's later layers
+    (their dependencies are not up); other stacks carry on. Returns
+    (ready, failures); a container in neither was skipped.
+    """
+    ready: list[str] = []
+    failures: dict[str, Exception] = {}
+
+    def start_one(name: str) -> None:
+        container = client.containers.get(name)
+        container.start()
+        wait_until_ready(container, timeout, clock, sleep)
+        ready.append(name)
+
+    for step in ordering.unpause_steps():
+        _run_step(step, stacks, start_one, failures, stop_on_error=True)
+    return ready, failures

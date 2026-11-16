@@ -202,7 +202,7 @@ def render_plan(plan: BackupPlan) -> str:
                 lines.append(f"  services of {member}:")
                 lines += [f"    {line}" for line in render_tree(inner.forest, root=member)]
         lines += ["", "Pause order (dependents first; entries on one line run in parallel):"]
-        lines += _pause_lines(o.pause_steps(), plan.stacks)
+        lines += order_lines(o.pause_steps(), plan.stacks)
 
     lines += ["", "Volumes:"]
     if not plan.volumes:
@@ -245,10 +245,10 @@ def render_plan(plan: BackupPlan) -> str:
     return "\n".join(lines)
 
 
-def _pause_lines(
+def order_lines(
     steps: list[list[tuple[str, list[list[str]]]]], stacks: dict[str, StackDescriptor]
 ) -> list[str]:
-    """Numbered pause steps naming the running containers; stopped ones are never paused."""
+    """Numbered steps naming the running containers; stopped ones are never touched."""
     lines: list[str] = []
     for step in steps:
         entries = []

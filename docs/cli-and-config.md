@@ -16,8 +16,8 @@ There are two kinds of settings, kept in different places:
 | `RESTIC_REPOSITORY` | `repo.location` | required | Any restic repository string. An absolute path is a local repo, e.g. for testing |
 | `RESTIC_PASSWORD_FILE` | `repo.password_file` | | Path to the repo password file |
 | `RESTIC_PASSWORD_COMMAND` | `repo.password_command` | | Command that prints the password. Exactly one of file/command is required |
-| `DASBAR_SNAPSHOT_TAG_PREFIX` | `snapshot.tag_prefix` | `dasbar` | zfs tag: `<dataset>@dasbar-<stack>-<timestamp>` |
-| `DASBAR_RESTORE_DATASET_ROOT` | `snapshot.restore_dataset_root` | unset | `restore` creates fresh datasets under here |
+| `DASBAR_SNAPSHOT_TAG_PREFIX` | `snapshot.tag_prefix` | `dasbar` | zfs tag: `<dataset>@dasbar-<stack>-<timestamp>`; a restore's safety snapshot is `<dataset>@dasbar-pre-restore-<stack>-<timestamp>` |
+| `DASBAR_RESTORE_DATASET_ROOT` | `snapshot.restore_dataset_root` | unset | Reserved for `verify --deep`'s scratch restore; `restore` itself restores in place and does not use it |
 | `DASBAR_IMAGES_ARCHIVE_BY_DEFAULT` | `images.archive_by_default` | `true` | `docker save` into the backup, not just a digest pin |
 | `DASBAR_IMAGES_ARCHIVE_SIZE_LIMIT_MB` | `images.archive_size_limit_mb` | `2048` | Above this, fall back to digest-pull unless overridden |
 | `DASBAR_RETENTION_KEEP_DAILY` / `_WEEKLY` / `_MONTHLY` | `retention.keep_daily` / `keep_weekly` / `keep_monthly` | `7` / `4` / `6` | Default retention for every stack |
@@ -77,12 +77,12 @@ Global flags on every command: `--config PATH` (optional; default `/etc/dasbar/c
 
 | Command | Args | Key flags | What it does | Modules touched |
 |---|---|---|---|---|
-| `dasbar backup <stack>` | stack name | `--dry-run`, `--confirm-group-size` | Resolves the stack's BackupGroup, pauses+snapshots it atomically, backs up each member via restic, prunes | config, discovery, groups, docker_ctl, state, snapshot/zfs_backend, backup, manifest, retention |
-| `dasbar restore <stack>` | stack name | `--snapshot ID` \| `--latest` (default) \| `--at TIMESTAMP`, `--dry-run`, `--yes` | Restores a stack — and its whole group, if the chosen backup was a group backup — from its manifest | config, backup, manifest, snapshot/zfs_backend, docker_ctl, restore |
+| `dasbar backup <stack>` | stack name | `--dry-run`, `--confirm-group-size`, `--init-repo` | Resolves the stack's BackupGroup, pauses+snapshots it atomically, backs up each member via restic, prunes | config, discovery, groups, docker_ctl, state, snapshot/zfs_backend, backup, manifest, retention |
+| `dasbar restore <stack>` | stack name | `--snapshot ID` \| `--latest` (default) \| `--at TIMESTAMP`, `--dry-run`, `--yes`, `--timeout SECONDS` | Restores a stack in place — and its whole group, if the chosen backup was a group backup — after a safety snapshot of the current data | config, backup, manifest, discovery, snapshot/zfs_backend, docker_ctl, state, restore |
 | `dasbar list [stack]` | optional stack filter | `--json`, `--group GROUP_ID` | Lists backups, queried live from restic (tags + manifest sidecars) — never a local index | config, backup |
 | `dasbar verify <stack>` | stack name | `--snapshot ID`, `--deep` | `restic check` + manifest schema validation; `--deep` adds a scratch restore-and-boot | config, backup, manifest, restore |
 | `dasbar inspect <stack>` | stack name | `--json` | Read-only: shows the resolved StackDescriptor, dataset mapping, and computed BackupGroup — no pause, no snapshot | discovery, groups, snapshot/zfs_backend |
-| `dasbar recover` | none | `--dry-run` | Finds orphaned journal entries, unpauses the containers they name, destroys orphaned snapshots | state, docker_ctl, snapshot/zfs_backend |
+| `dasbar recover` | none | `--dry-run` | Finds orphaned journal entries. For a backup: unpauses the containers they name and destroys orphaned snapshots. For a restore: rolls a half-finished restore back to its safety snapshot, then starts the containers it stopped | state, docker_ctl, snapshot/zfs_backend |
 | `dasbar stacks` | none | — | Read-only: lists every Compose stack on the host, whether it is enabled (`dasbar.enable`), and its declared dependencies and label problems | discovery |
 | `dasbar config validate` | none | — | Validates the effective global settings (environment variables over the optional config.toml), reports errors, no side effects | config |
 
@@ -128,27 +128,40 @@ flowchart TD
 
 ### `dasbar restore <stack>`
 
+Restores in place: the stacks must still exist on the host, and dasbar stops and starts their existing containers rather than creating any. Whatever deployed a stack (Arcane, Portainer, `docker compose`) therefore stays in charge of its definition, and dasbar never needs the Compose CLI or the compose files. A stack that no longer exists has to be redeployed first; the restore refuses and names the compose file recorded in the backup's manifest.
+
 ```mermaid
 flowchart TD
     A["dasbar restore &lt;stack&gt; [--snapshot/--latest/--at]"] --> B[Load global settings]
-    B --> C["restic snapshots --tag &lt;stack&gt;:\nresolve target snapshot + manifest sidecar"]
-    C --> D{Manifest has\na group_id?}
-    D -- Yes --> E["Look up sibling manifests\nsharing that group_id"]
-    E --> F{"--yes passed,\nor user confirms\nrestoring the whole group?"}
-    F -- No --> F1["Abort: restoring one member\nof a group backup alone\nbreaks joint consistency"]
-    F -- Yes --> G[Proceed with all group members]
-    D -- No --> G
-    G --> H["zfs create fresh dataset(s)\nunder restore_dataset_root"]
-    H --> I["restic restore into\nthe fresh dataset(s)"]
-    I --> J["Reconstruct compose file,\n.env, secrets from manifest"]
-    J --> K["Resolve images:\nload archived tar, or pull by digest"]
-    K --> L["Stack layers from dasbar.depends_on\n(dependencies first; group restores only)"]
-    L --> M["Per stack: service layers from\ncom.docker.compose.depends_on"]
-    M --> N["docker compose up\nin resolved order"]
-    N --> O{Healthcheck / readiness\npoll passes per service?}
-    O -- "No (timeout)" --> O1["Fail loudly:\nreport which service never became ready"]
-    O -- Yes --> P["Exit 0"]
+    B --> C["restic snapshots --tag stack:&lt;stack&gt;:\nchoose the backup, read its manifest sidecar"]
+    C --> D["Find every group member's backup\nfrom the same run (shared group_id)"]
+    D --> D1{All present?}
+    D1 -- No --> D2["Refuse: the group cannot be\nrestored to one instant"]
+    D1 -- Yes --> E["Discover the stacks as they are now;\ncheck each dataset still has its mountpoint,\nis visible to dasbar, has nothing mounted\ninside it, and is not used outside the group"]
+    E --> F{Blockers?}
+    F -- Yes --> F1["Refuse, naming each one"]
+    F -- No --> G{"--yes, or the user\nconfirms the overwrite?"}
+    G -- No --> G1[Abort]
+    G -- Yes --> H["state.py: write journal entry\n(operation: restore)"]
+    H --> I["docker_ctl: stop running containers,\ndependents first"]
+    I --> J["zfs snapshot ds1@pre-restore ds2@pre-restore ...\n(safety copy, single atomic call)"]
+    J --> K["restic restore &lt;id&gt;:&lt;staged path&gt;\n--target &lt;mountpoint&gt; --delete\n(once per dataset)"]
+    K -- "a dataset fails" --> K1["zfs rollback every dataset,\ndestroy the safety snapshot,\nstart the containers again"]
+    K1 --> K2["Exit 1: nothing changed"]
+    K --> L["docker_ctl: start the containers,\ndependencies first; each service layer\nwaits until running (and healthy,\nif it has a healthcheck)"]
+    L --> M["state.py: clear journal entry"]
+    M --> N["Print the zfs rollback / destroy\ncommands for the kept safety snapshot"]
+
+    I -.->|process killed| X["Orphaned journal entry"]
+    K -.->|process killed| X
+    X -.-> Y["'dasbar recover': roll back if the\nrestore was unfinished, then start\nthe containers"]
 ```
+
+- **Choosing the backup:** the newest by default; `--snapshot` takes a restic snapshot ID or a unique prefix; `--at` takes the newest backup at or before an ISO 8601 time (UTC when no offset is given).
+- **Groups:** a group backup is always restored as a whole. If a member's backup from the same run is gone (for example removed by `restic forget`), the restore refuses rather than mixing instants. A dataset shared by several members is restored once.
+- **Containers:** only containers that are running (or restarting) are stopped, and exactly those are started again; a paused container is a blocker. Containers that exist now but were not in the backup, or that run a different image than at backup time, are reported as warnings.
+- **The safety snapshot** is kept after a successful restore, so the restore can be undone with `zfs rollback`; dasbar prints the rollback and destroy commands. It holds the replaced data until it is destroyed.
+- **A container that does not start** (or becomes unhealthy, or is not ready within `--timeout`) is reported and the command exits 1; its dependents in the same stack are not started. The data stays restored.
 
 ### `dasbar recover`
 

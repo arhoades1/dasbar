@@ -6,7 +6,7 @@ Whole-stack Docker Compose backup and recovery. dasbar pauses a stack, takes an 
 
 Stacks that share a ZFS dataset, or that declare a dependency on each other, are backed up together as one coordinated group.
 
-**Status:** early development. `backup` (implemented but not yet verified on a real ZFS host), `recover`, `stacks`, `inspect`, and `config validate` are implemented; every other command is a stub that exits with "not implemented". See [architecture.md](docs/architecture.md) for the design and phase plan, and [cli-and-config.md](docs/cli-and-config.md) for the config schema and command flows.
+**Status:** early development. `backup`, `restore`, `list`, `recover`, `stacks`, `inspect`, and `config validate` are implemented; `verify` is a stub that exits with "not implemented". `backup` and `restore` have not yet been verified on a real ZFS host. See [architecture.md](docs/architecture.md) for the design and phase plan, and [cli-and-config.md](docs/cli-and-config.md) for the config schema and command flows.
 
 ## Install
 
@@ -32,7 +32,7 @@ docker compose run --rm dasbar --version
 docker compose run --rm dasbar backup my-stack --dry-run
 ```
 
-`backup` and `config validate` read their settings from environment variables (see Configuration below); put them in a `.env` file next to the compose file (see [.env.example](.env.example)). `--version` needs none.
+`backup`, `restore`, `list` and `config validate` read their settings from environment variables (see Configuration below); put them in a `.env` file next to the compose file (see [.env.example](.env.example)). `--version` needs none.
 
 dasbar is a CLI, not a service; this compose file runs one command per `run`. (The Arcane test runner instead idles so you can shell in.) For scheduled backups, run the same `docker compose run` line from host cron, once per backup group (not once per member stack).
 
@@ -51,12 +51,12 @@ Global flags on every command: `--config PATH` (optional config file; default `/
 | Command | Status | Description |
 |---|---|---|
 | `dasbar backup <stack> --dry-run` | implemented | Shows the backup plan without pausing or changing anything |
-| `dasbar backup <stack>` | stub | Pauses the stack's group, snapshots atomically, backs up each member with restic, prunes |
-| `dasbar restore <stack>` | stub | Restores a stack (and its whole group, if it was a group backup) from a backup |
-| `dasbar list [stack]` | stub | Lists backups, queried live from restic |
+| `dasbar backup <stack>` | implemented | Pauses the stack's group, snapshots atomically, backs up each member with restic, prunes; `--init-repo` creates the restic repository on first use |
+| `dasbar restore <stack>` | implemented | Restores a stack in place (and its whole group, if it was a group backup), after a safety snapshot of the current data |
+| `dasbar list [stack]` | implemented | Lists backups, queried live from restic; `--group ID` and `--json` narrow and format the output |
 | `dasbar verify <stack>` | stub | Checks repo integrity and manifests; `--deep` does a scratch restore and boot |
 | `dasbar inspect <stack>` | implemented | Read-only view of the resolved stack, dataset mapping and backup group |
-| `dasbar recover` | stub | Unpauses containers and cleans up snapshots left by a killed run |
+| `dasbar recover` | implemented | Cleans up after a killed run: unpauses containers and drops the snapshot of a backup, or rolls back and restarts the stacks of a restore; `--dry-run` only lists them |
 | `dasbar stacks` | implemented | Lists the Compose stacks on this host and whether each is enabled for backup (`dasbar.enable`) |
 | `dasbar config validate` | implemented | Validates the effective settings (environment variables over the optional config file) and checks the password file and local repo directory |
 
@@ -77,6 +77,18 @@ Loads the settings, discovers the stack and its `dasbar.*` labels from Docker, w
 It exits 1 if there are blockers: a stack in the group that isn't enabled (`dasbar.enable`), a bad or unknown `dasbar.*` label, a dependency loop (`a -> b -> a`, shown with the path), a `dasbar.depends_on` naming a stack that isn't running anywhere, a volume inside a dataset rather than at its root, a volume not on any dataset, or a group larger than `groups.confirm_size_threshold` (override with `--confirm-group-size`).
 
 Without ZFS, dataset checks are skipped, and stacks are only grouped by identical host path.
+
+### `restore`
+
+```
+dasbar restore <stack> [--snapshot ID | --at TIME] [--dry-run] [--yes] [--timeout SECONDS]
+```
+
+Restores the newest backup of a stack, or the one named by `--snapshot` (an ID or unique prefix from `dasbar list`) or `--at` (the newest at or before an ISO 8601 time, UTC unless an offset is given). A group backup is restored as a whole, so every member returns to the same instant.
+
+The restore happens in place. dasbar stops the group's running containers (dependents first), takes a ZFS safety snapshot of every dataset it is about to overwrite, restores each dataset from restic (deleting files that are not in the backup), then starts the containers again (dependencies first, waiting for each to be running, and healthy if it has a healthcheck). If any dataset fails to restore, every dataset is rolled back to the safety snapshot and the containers are started again. After a successful restore the safety snapshot is kept so the restore can be undone; dasbar prints the `zfs rollback` and `zfs destroy` commands for it.
+
+The stacks must still exist: dasbar does not create containers, so a stack that is gone has to be redeployed first. `--dry-run` prints the plan and every blocker without changing anything, for example a paused container, a dataset that is no longer at its mountpoint or is not visible inside the dasbar container, another filesystem mounted inside a dataset, or a stack outside the group using one of its datasets. Without `--yes` it asks for confirmation, and it refuses when there is no terminal to ask on.
 
 ### `inspect`
 
@@ -166,7 +178,7 @@ Expected:
 - `dasbar-test-app`: a group of `app`, `cache` and `sibling`, with the cache/sibling link reported as `share dataset tank/dasbar-test/cache/redis`, every volume on its own dataset, and no blockers (exit 0).
 - `dasbar-test-subdir`: a blocker saying the volume is a subdirectory of dataset `tank/dasbar-test` (exit 1).
 
-Nothing writes to the pool yet except the stacks' own data: snapshots aren't implemented, so the dry run only reads dataset properties.
+The dry run only reads dataset properties. A real `backup` (without `--dry-run`) creates a snapshot of each dataset in the group and destroys it once the backup has been sent to restic; pass `--init-repo` the first time to create the repository in `testing/repo/`.
 
 ## Running the test stacks from Arcane
 

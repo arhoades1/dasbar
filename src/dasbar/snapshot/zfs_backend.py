@@ -63,5 +63,10 @@ class ZFSBackend(SnapshotBackend):
                 removed.append(dataset)
         return removed
 
+    def rollback(self, datasets: Sequence[str], tag: str) -> None:
+        # Without -r, zfs refuses when a newer snapshot exists rather than destroying it.
+        for dataset in datasets:
+            _zfs(["rollback", f"{dataset}@{tag}"])
+
     def resolve_path(self, match: DatasetMatch, tag: str) -> str:
         return f"{match.mountpoint.rstrip('/')}/.zfs/snapshot/{tag}"

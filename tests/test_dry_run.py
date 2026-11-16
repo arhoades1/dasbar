@@ -63,6 +63,9 @@ class FakeZFS(SnapshotBackend):
     def destroy(self, datasets, tag):
         raise AssertionError("a dry run must not destroy")
 
+    def rollback(self, datasets, tag):
+        raise AssertionError("a dry run must not roll back")
+
     def resolve_path(self, match, tag):
         raise AssertionError("a dry run must not resolve snapshot paths")
 
@@ -79,6 +82,9 @@ class NoZFS(SnapshotBackend):
 
     def destroy(self, datasets, tag):
         raise AssertionError("a dry run must not destroy")
+
+    def rollback(self, datasets, tag):
+        raise AssertionError("a dry run must not roll back")
 
     def resolve_path(self, match, tag):
         raise AssertionError("a dry run must not resolve snapshot paths")

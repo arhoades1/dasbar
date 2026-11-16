@@ -1,4 +1,4 @@
-"""Thin wrapper around the restic CLI: backup, list and forget.
+"""Thin wrapper around the restic CLI: backup, list, forget and restore.
 
 restic does the deduplication, encryption and transfer; this module only builds
 its command lines, keeps the repository password out of argv, and parses the
@@ -216,6 +216,19 @@ class Restic:
             raise self._fail("snapshots", out)
         listing = next((m for m in out.messages if m.get("message_type") == "list"), None)
         return listing["items"] if listing else []
+
+    def restore(self, snapshot_id: str, path: str, target: str) -> dict[str, Any]:
+        """Make `target` hold exactly the contents of `path` in the snapshot.
+
+        Files under `target` that are not in the backup are deleted. Returns
+        restic's summary (empty if it printed none).
+        """
+        out = self._run(
+            ["restore", f"{snapshot_id}:{path}", "--target", target, "--delete", "--json"]
+        )
+        if out.returncode != 0:
+            raise self._fail("restore", out)
+        return next((m for m in out.messages if m.get("message_type") == "summary"), {})
 
     def forget(self, stack: str, policy: RetentionPolicy) -> None:
         """Apply `policy` to one stack's snapshots and prune what is no longer referenced.

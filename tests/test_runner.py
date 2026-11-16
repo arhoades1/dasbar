@@ -24,9 +24,10 @@ class Events(list):
 class Backend(SnapshotBackend):
     """ZFS stand-in recording what was asked of it."""
 
-    def __init__(self, events, datasets, fail_snapshot=False, fail_destroy=False):
+    def __init__(self, events, datasets, fail_snapshot=False, fail_destroy=False, fail_rollback=False):
         self.events, self.datasets = events, datasets  # datasets: {mountpoint: name}
         self.fail_snapshot, self.fail_destroy = fail_snapshot, fail_destroy
+        self.fail_rollback = fail_rollback
         self.existing: set[str] = set()
 
     def is_available(self):
@@ -51,6 +52,11 @@ class Backend(SnapshotBackend):
         gone = [d for d in datasets if f"{d}@{tag}" in self.existing]
         self.existing -= {f"{d}@{tag}" for d in datasets}
         return gone
+
+    def rollback(self, datasets, tag):
+        self.events.append(("rollback", tuple(datasets), tag))
+        if self.fail_rollback:
+            raise RuntimeError("newer snapshot exists")
 
     def resolve_path(self, match, tag):
         return f"{match.mountpoint}/.zfs/snapshot/{tag}"
