@@ -20,6 +20,7 @@ A few technical words, tools, and concepts come up throughout this document. The
 - **Label** — a small piece of metadata attached to a container, which DASBAR reads to learn whether to back it up and how.
 - **Manifest** — a record stored with each stack's backup that describes what the stack consisted of when it was captured: its containers, their settings, where each piece of data came from, and which backups were captured together.
 - **Restic** — the backup tool DASBAR hands frozen data off to for the actual transfer, deduplication, and encryption.
+- **Rollback** — returning a piece of storage to the exact state recorded in an earlier snapshot, discarding every change made since.
 - **Retention** — the rule that decides how many older backups are kept (for example, a number of daily, weekly, and monthly backups) before the oldest are removed.
 - **Snapshot** — a frozen, read-only copy of storage as it existed at one specific instant in time.
 - **Volume** — the place on disk where a container's persistent data (anything that should survive a restart) actually lives.
@@ -43,7 +44,7 @@ DASBAR is organized around a handful of distinct operations. What follows descri
 
 - **Restore** — `dasbar restore <stack>`. Brings a stack — and anything that was backed up together with it — back from a previous backup.
 
-- **Recover** — `dasbar recover`. Cleans up after a backup that was interrupted partway through — for example if DASBAR was killed while a stack was still paused — by resuming anything left paused and discarding any snapshot that never got used.
+- **Recover** — `dasbar recover`. Cleans up after a backup or restore that was interrupted partway through — for example if DASBAR was killed while a stack was still paused — by returning the affected stacks to a consistent, running state.
 
 ### Implementation Status
 
@@ -54,7 +55,7 @@ DASBAR is organized around a handful of distinct operations. What follows descri
 - [x] Run a backup (`dasbar backup <stack>`)
 - [x] List backups (`dasbar list [stack]`)
 - [ ] Verify (`dasbar verify <stack>`)
-- [ ] Restore (`dasbar restore <stack>`)
+- [x] Restore (`dasbar restore <stack>`)
 - [x] Recover (`dasbar recover`)
 
 Let's look into these processes in further detail.
@@ -229,14 +230,126 @@ Freezing the shared storage in the unsafe case would freeze that unrelated data 
 
 The list of existing backups is never stored by DASBAR itself. It is read from the backup destination each time it is requested, because a separate copy could drift from reality, for example after an old backup is removed by hand. For each backup, the list shows the stack, the time it was taken, the identifier of the group it belongs to, the number of folders it contains, and the name of the snapshot it was captured from. Backups from the same run share a group identifier, and the list can be narrowed to a single stack or a single group.
 
+## Restores
+
+This section walks through what happens when a stack is restored from a backup, using the same example stacks as the Backups section.
+
+### Choosing a Backup
+
+By default, DASBAR restores the most recent backup of the requested stack. A specific backup can be chosen instead, either by its identifier as shown in the list of backups, or by a point in time, in which case the most recent backup taken at or before that time is used.
+
+### Restoring the Whole Group
+
+A backup of **dasbar-test-app** was taken together with **dasbar-test-cache** and **dasbar-test-sibling**, at the same instant. Restoring only one of them would leave the group in a combination that never existed, such as an app whose database refers to cache entries from a different point in time. DASBAR therefore restores every stack in the group from the same run, which it identifies using the group identifier recorded in each manifest.
+
+```mermaid
+graph LR
+    req(["Restore requested for<br/>dasbar-test-app"])
+    subgraph run["Backups from the same run"]
+        app([dasbar-test-app])
+        cache([dasbar-test-cache])
+        sibling([dasbar-test-sibling])
+    end
+    req --> app
+    app -->|"same group identifier"| cache
+    app -->|"same group identifier"| sibling
+```
+
+If the backup of any member from that run is no longer available, for example because it was removed by the retention rule, DASBAR refuses to proceed rather than restore an incomplete group. Storage that is shared between stacks, such as the storage used by both the cache and the sibling, is restored only once, since both stacks' copies come from the same snapshot.
+
+### Restoring In Place
+
+DASBAR restores each stack's data back to the storage it originally came from, and it stops and starts the stack's existing containers rather than creating new ones. This follows the same principle as the rest of the tool: DASBAR only works with what Docker already knows, and whatever originally deployed a stack remains responsible for how that stack is defined. As a result, a stack must still exist on the host to be restored. A stack that has been removed must first be deployed again by the tool that manages it; DASBAR names the Compose file recorded in the manifest to assist with this.
+
+### Checking Before Changing Anything
+
+As with a backup, DASBAR builds a full plan before it changes anything, and refuses to proceed if anything in that plan is unsafe. The following prevent a restore:
+
+- **A stack in the group no longer exists on the host.**
+- **A container is paused.** Its state is uncertain, so it must be resumed or stopped by hand first.
+- **A piece of storage is no longer where it was.** If the location that held a stack's data is no longer the root of its own dataset, a safety snapshot of it cannot be taken.
+- **A piece of storage is not visible to DASBAR.** Writing to a location that DASBAR's container cannot see would place the data inside the container rather than on the actual storage, so the restore would appear to succeed while changing nothing.
+- **Other storage is mounted inside the restored storage.** Restoring removes files that are not part of the backup, which would include the contents of that other storage.
+- **A stack outside the group uses the same storage.** Its data would be overwritten while it is still running.
+
+DASBAR also reports changes since the backup was taken that do not prevent a restore but may deserve attention, such as containers that have been added or removed, or containers now running a different version of their software than the one the data was created with. A dry run shows this full plan without stopping or changing anything. A real restore shows the same plan and asks for confirmation before it continues.
+
+### Order of Operations
+
+Unlike a backup, a restore stops the containers instead of pausing them, since their data is about to be replaced and they must not be running when that happens. The order is the same as the pause order described in the Backups section: dependents first when stopping, and dependencies first when starting. When starting, DASBAR waits for each step to be running before beginning the next one. For a container that has a health check, it also waits until the container reports itself as healthy, so that the app is never started before the cache it depends on is able to serve it.
+
+```mermaid
+flowchart LR
+    A["Stop the app"]
+    B1["Stop the cache"]
+    B2["Stop the sibling"]
+    C["Safety snapshot,<br/>then restore the data"]
+    D1["Start the cache<br/>and wait until ready"]
+    D2["Start the sibling<br/>and wait until ready"]
+    E["Start the app<br/>and wait until ready"]
+
+    A --> B1 --> C
+    A --> B2 --> C
+    C --> D1 --> E
+    C --> D2 --> E
+```
+
+Only containers that were running before the restore are stopped and started again. A container that was already stopped remains stopped.
+
+### The Safety Snapshot
+
+Before any data is replaced, DASBAR takes a snapshot of the current state of every piece of storage it is about to restore, in a single atomic operation, in the same way it does during a backup. This safety snapshot is a complete record of the data as it was immediately before the restore, and it makes the restore reversible.
+
+After a successful restore, the safety snapshot is kept rather than discarded, and DASBAR reports how to roll the storage back to it, as well as how to discard it once it is no longer needed. Because it preserves the data that was replaced, the safety snapshot continues to use storage space until it is discarded.
+
+### Restoring the Data
+
+Each piece of storage is then restored from the backup by restic. Files that are present in the backup are written back, and files that are not present in the backup are removed, so that each piece of storage matches the backup exactly rather than containing a mixture of old and new data.
+
+If restoring any one piece of storage fails, DASBAR rolls every piece of storage in the group back to the safety snapshot and starts the containers again. The stacks are then exactly as they were before the restore began, and the failure is reported.
+
+```mermaid
+flowchart TD
+    A["Stop the containers"] --> B["Take the safety snapshot"]
+    B --> C["Restore each piece of storage"]
+    C -->|"All succeed"| D["Start the containers"]
+    D --> E["Keep the safety snapshot<br/>so the restore can be undone"]
+    C -->|"Any one fails"| F["Roll every piece of storage<br/>back to the safety snapshot"]
+    F --> G["Discard the safety snapshot"]
+    G --> H["Start the containers;<br/>nothing has changed"]
+```
+
+### Containers That Do Not Start
+
+If a container fails to start, stops unexpectedly, reports itself as unhealthy, or does not become ready within the allowed time, DASBAR reports it and does not start the containers within the same stack that depend on it. Other stacks in the group continue to be started. The restored data is left in place in this case, because the restore itself succeeded; the problem lies with the application, and the safety snapshot remains available if the restore needs to be undone.
+
+### Interrupted Restores and Recovery
+
+A restore uses the journal in the same way a backup does. Before stopping anything, DASBAR records which containers it is about to stop, which storage it is about to restore, and the name of the safety snapshot, and it updates the record as the restore progresses. While the record exists, no backup or restore of the affected stacks will start.
+
+If DASBAR is stopped outright partway through a restore, recovery uses the last recorded step to decide how to return the stacks to a consistent state:
+
+```mermaid
+flowchart TD
+    A["Leftover restore journal"] --> B{"How far did<br/>the restore get?"}
+    B -->|"Before any data changed"| C["Start the containers<br/>and discard the safety snapshot"]
+    B -->|"While data was being restored"| D["Roll every piece of storage<br/>back to the safety snapshot"]
+    D --> C
+    B -->|"After all data was restored"| E["Start the containers<br/>and keep the safety snapshot"]
+    C --> F["Journal removed"]
+    E --> F
+```
+
+If the rollback itself fails, recovery leaves the containers stopped rather than starting them on data that may be only partially restored, and the record is kept so that recovery can be run again once the problem is resolved.
+
 ## Host Requirements
 
 DASBAR is delivered as a container, but the work it does affects the host that runs it. For a backup to proceed, the container needs the following:
 
-- **Control of Docker.** Access to the host's Docker, in order to find the stacks and to pause and resume their containers.
+- **Control of Docker.** Access to the host's Docker, in order to find the stacks, to pause and resume their containers during a backup, and to stop and start them during a restore.
 - **Access to the storage system.** Access to the host's ZFS devices, so that datasets can be examined and snapshots created and discarded.
 - **An elevated permission.** Creating snapshots and presenting them at a fixed location both require an administrative permission that containers do not receive by default. On hosts where Docker applies a default security profile that blocks this kind of operation even when the permission is granted, that profile must be relaxed for the DASBAR container only.
-- **A matching view of storage.** The storage must be visible inside the container at the same locations as on the host, because the snapshots are read from the storage's own location.
+- **A matching view of storage.** The storage must be visible inside the container at the same locations as on the host, because the snapshots are read from the storage's own location, and a restore writes the data back to that same location.
 - **A place for the journal.** The directory holding the journal must be kept outside the container, so that it survives the container being recreated. Otherwise, a record left by an interrupted backup could be lost along with the container.
 - **Access to the backup destination,** including its password.
 
