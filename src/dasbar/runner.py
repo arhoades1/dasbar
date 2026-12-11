@@ -99,10 +99,12 @@ def run_backup(
             for vp in plan.volumes
             if vp.stack == member and vp.match is not None and vp.status == "ok"
         }
-        if not sources:
-            log(f"{member}: no volumes to back up, skipping")
-            continue
-        log(f"{member}: backing up {len(sources)} dataset(s)")
+        # A member without datasets still gets a snapshot holding its manifest, so a
+        # restore can find every member of the group and bring it back to one instant.
+        if sources:
+            log(f"{member}: backing up {len(sources)} dataset(s)")
+        else:
+            log(f"{member}: no datasets; recording its manifest only")
         try:
             manifest = build_manifest(member, plan, client, journal.run_id, staging_root)
             sidecar = write_manifest(manifest, staging_root)

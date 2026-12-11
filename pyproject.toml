@@ -3,6 +3,8 @@ name = "dasbar"
 version = "0.1.0"
 description = "Whole-stack Docker backup/recovery tool (ZFS snapshot + restic)"
 requires-python = ">=3.11"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
 dependencies = [
     "typer>=0.12",
     "pydantic>=2",
@@ -19,7 +21,7 @@ testpaths = ["tests"]
 dasbar = "dasbar.cli:app"
 
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

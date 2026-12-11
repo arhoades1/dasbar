@@ -381,3 +381,29 @@ def test_orphaned_journal_on_a_group_member_blocks_the_plan():
     plan = build_plan("app", stacks, NoZFS(), cfg(), orphans=[orphan, unrelated])
     assert any("run abc" in b and "dasbar recover" in b for b in plan.blockers)
     assert not any("run def" in b for b in plan.blockers)
+
+
+def test_a_subdirectory_of_another_stacks_dataset_joins_its_group():
+    # Snapshotting pool/a also captures b's /pool/a/sub, so b must be paused with a;
+    # its subdirectory volume then blocks the backup instead of a restore of a later.
+    client = FakeClient(
+        [
+            container("a-x-1", "a", "x", ["/pool/a"]),
+            container("b-x-1", "b", "x", ["/pool/a/sub"]),
+        ]
+    )
+    plan = build_plan("a", discover_all(client), FakeZFS({"/pool/a": "pool/a"}), cfg())
+    assert plan.group.members == ["a", "b"]
+    assert "share dataset pool/a" in plan.group.links[0]
+    assert any("subdirectory of dataset pool/a" in b for b in plan.blockers)
+
+
+def test_subdirectories_of_different_datasets_stay_separate():
+    client = FakeClient(
+        [
+            container("a-x-1", "a", "x", ["/pool/a"]),
+            container("b-x-1", "b", "x", ["/pool/b/sub"]),
+        ]
+    )
+    zfs = FakeZFS({"/pool/a": "pool/a", "/pool/b": "pool/b"})
+    assert build_plan("a", discover_all(client), zfs, cfg()).group.members == ["a"]

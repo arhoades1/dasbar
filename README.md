@@ -1,4 +1,4 @@
-# dasbar
+# DASBAR
 
 **D**ocker **A**tomic **S**napshots, **B**ackups, **A**nd **R**ecovery.
 

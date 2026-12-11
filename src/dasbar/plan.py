@@ -56,8 +56,12 @@ def resolve_datasets(stacks: dict[str, StackDescriptor], backend: SnapshotBacken
         )
 
     def share_key(source: str) -> str:
+        # Any volume on a dataset is keyed by it, root or subdirectory alike: snapshotting
+        # the dataset captures both, so their stacks must be paused together. A
+        # subdirectory volume is still a blocker; grouping makes that visible at backup
+        # time rather than only when a restore finds the other stack in the way.
         match = matches.get(source)
-        return f"dataset {match.name}" if match and match.exact else f"path {source}"
+        return f"dataset {match.name}" if match else f"path {source}"
 
     return DatasetResolution(zfs_checked, matches, share_key, warnings)
 

@@ -167,3 +167,10 @@ def test_config_validate_command(tmp_path, monkeypatch):
     bad = runner.invoke(app, ["config", "validate"])
     assert bad.exit_code == 1
     assert "RESTIC_REPOSITORY" in bad.output
+
+
+def test_compose_file_passes_every_setting_into_the_container():
+    # Compose only forwards the variables it lists; an unlisted one is silently dropped.
+    compose = (Path(__file__).parent.parent / "docker-compose.yml").read_text()
+    listed = {line.strip()[2:] for line in compose.splitlines() if line.strip().startswith("- ")}
+    assert set(ENV_VARS.values()) | {"DASBAR_CONFIG"} <= listed

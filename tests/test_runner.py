@@ -306,3 +306,21 @@ def test_manifest_travels_in_the_snapshot_and_describes_the_stack(tmp_path):
     backups = [c for c in calls() if c["argv"][0] == "backup"]
     assert all(c["argv"][-1].endswith(MANIFEST_NAME) for c in backups)
     assert not list((tmp_path / "run").rglob(MANIFEST_NAME))  # removed afterwards
+
+
+def test_a_member_without_datasets_still_records_its_manifest(tmp_path):
+    # Without its own restic snapshot, a restore could not find this member of the group.
+    plan, kw, events, calls, mounts, store = world(tmp_path)
+    raw = [
+        container("app-web-1", "app", "web", ["/d/html"], depends_on="cache"),
+        container("cache-redis-1", "cache", "redis", []),
+    ]
+    kw["client"] = Docker(raw, events)
+    plan = build_plan("app", discover_all(kw["client"]), kw["backend"], kw["config"])
+    assert plan.group.members == ["app", "cache"] and not plan.blockers
+
+    outcome = run_backup(plan, **kw)
+    assert outcome.ok and set(outcome.results) == {"app", "cache"}
+    (cache_call,) = [c for c in calls() if c["argv"][0] == "backup" and "stack:cache" in c["argv"]]
+    assert cache_call["argv"][-1].endswith("/.manifests/cache/dasbar-manifest.json")
+    assert not any(str(tmp_path / "run/cache/") in " ".join(cmd) for cmd in mounts)

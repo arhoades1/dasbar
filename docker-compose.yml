@@ -31,12 +31,20 @@ services:
     image: dasbar:latest
     container_name: dasbar
 
-    # Passed through from `.env` / the shell only when set.
+    # Passed through from `.env` / the shell only when set. Every setting in
+    # docs/cli-and-config.md must be listed here, or it never reaches dasbar.
     environment:
       - RESTIC_REPOSITORY
       - RESTIC_PASSWORD_FILE
       - RESTIC_PASSWORD_COMMAND
       - DASBAR_CONFIG
+      - DASBAR_SNAPSHOT_TAG_PREFIX
+      - DASBAR_IMAGES_ARCHIVE_BY_DEFAULT
+      - DASBAR_IMAGES_ARCHIVE_SIZE_LIMIT_MB
+      - DASBAR_RETENTION_KEEP_DAILY
+      - DASBAR_RETENTION_KEEP_WEEKLY
+      - DASBAR_RETENTION_KEEP_MONTHLY
+      - DASBAR_GROUPS_CONFIRM_SIZE_THRESHOLD
 
     volumes:
       # Control the host's containers (pause/unpause, inspect).

@@ -46,17 +46,6 @@ DASBAR is organized around a handful of distinct operations. What follows descri
 
 - **Recover** — `dasbar recover`. Cleans up after a backup or restore that was interrupted partway through — for example if DASBAR was killed while a stack was still paused — by returning the affected stacks to a consistent, running state.
 
-### Implementation Status
-
-- [x] List stacks (`dasbar stacks`)
-- [x] Inspect (`dasbar inspect <stack>`)
-- [x] Check configuration (`dasbar config validate`)
-- [x] Run a backup dry-run (`dasbar backup <stack> --dry-run`)
-- [x] Run a backup (`dasbar backup <stack>`)
-- [x] List backups (`dasbar list [stack]`)
-- [x] Restore (`dasbar restore <stack>`)
-- [x] Recover (`dasbar recover`)
-
 Let's look into these processes in further detail.
 
 ## Backups

@@ -401,3 +401,21 @@ def test_recover_does_not_start_containers_on_data_it_could_not_roll_back(tmp_pa
     report = recover_one(restore_journal(store, PHASE_RESTORING), store, client, backend)
     assert not report.ok and "start" not in [e[0] for e in events]
     assert len(store.orphans()) == 1
+
+
+def test_a_member_backed_up_without_datasets_is_stopped_and_started_with_the_group(
+    tmp_path, monkeypatch
+):
+    # sibling has no volumes of its own: its backup holds only its manifest.
+    monkeypatch.setitem(MANIFESTS, "sibling", manifest("sibling", [], ["sibling-reader-1"]))
+    raw = raw_containers()
+    raw[2] = container("sibling-reader-1", "sibling", "reader", [], depends_on="cache")
+    plan, kw, events = plan_for(tmp_path, raw=raw)
+    assert plan.blockers == [] and plan.member_names == GROUP
+    assert [(d.dataset, d.stacks) for d in plan.datasets] == [
+        ("tank/html", ["app"]), ("tank/redis", ["cache"])
+    ]
+
+    outcome = run_restore(plan, **kw)
+    assert outcome.ok and "sibling-reader-1" in outcome.started
+    assert ("stop", "sibling-reader-1") in events
